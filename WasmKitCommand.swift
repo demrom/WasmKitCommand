@@ -714,6 +714,11 @@ private final class ForkRun {
                        Function(store: store, parameters: [.i32, .i32], results: [.i32]) { caller, args in
             [.i32(UInt32(bitPattern: try self.fork(caller, data: args[0].i32, length: args[1].i32)))]
         })
+        imports.define(module: "ashell_v1", name: "process_has_cwd",
+                       Function(store: store, parameters: [], results: [.i32]) { _, _ in
+            guard self.entered, self.prelude == nil else { return [.i32(UInt32(bitPattern: -58))] }
+            return [.i32(processes.wasi.hasProcessWorkingDirectory ? 1 : 0)]
+        })
         imports.define(module: "ashell_v1", name: "process_chdir_at",
                        Function(store: store, parameters: [.i32, .i32, .i32], results: [.i32]) { caller, args in
             guard self.entered, self.prelude == nil else { return [.i32(UInt32(bitPattern: -58))] }
