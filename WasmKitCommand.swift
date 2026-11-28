@@ -894,7 +894,7 @@ private final class ForkRun {
 
     private func instantiate(_ module: Module, store: Store, processes: ProcessBridge, tty: TTYBridge,
                              replacementWASI: WASIBridgeToHost? = nil, heldImage: Bool = false,
-                             continuation: IndexedWasmKitFork? = nil) throws -> Instance {
+                             continuation: IndexedWASIFork? = nil) throws -> Instance {
         var imports = Imports()
         if let prelude {
             // Only read-only WASI helpers and private fd_close are exposed in
@@ -973,7 +973,7 @@ private final class ForkRun {
                                                            heldImage: heldImage), run: run)
     }
 
-    static func validateIndexed(_ indexed: IndexedWasmKitFork) throws {
+    static func validateIndexed(_ indexed: IndexedWASIFork) throws {
         let wasi = try WASIBridgeToHost(args: [], environmentEntries: [], fileSystemOptions: .hostForCommandThread())
         try wasi.runAndClose { wasi in
             let processes = ProcessBridge(wasi: wasi, directory: "", environment: [])
@@ -993,7 +993,7 @@ private final class ForkRun {
     }
 
     static func execute(_ module: Module, processes: ProcessBridge, tty: TTYBridge, heldImage: Bool = false,
-                        continuation: IndexedWasmKitFork? = nil) throws -> UInt32 {
+                        continuation: IndexedWASIFork? = nil) throws -> UInt32 {
         var image: PreparedImage
         if let continuation {
             let run = ForkRun()
@@ -1020,7 +1020,7 @@ private final class ForkRun {
     }
 
     private func enter(_ image: PreparedImage, processes: ProcessBridge, tty: TTYBridge,
-                       continuation: IndexedWasmKitFork?) throws -> UInt32 {
+                       continuation: IndexedWASIFork?) throws -> UInt32 {
         let parent = image.instance
         entered = true
         defer { entered = false }
@@ -1080,7 +1080,11 @@ private final class ForkRun {
 
 // The executor pins decoded state at prepare time. Neither file is read at
 // commit or rewind, so post-prepare file changes cannot substitute an image.
-private final class IndexedWasmKitFork {
+private final class IndexedWASIFork {
+    enum Engine: String { case wasmKit = "ASW1", javaScriptCore = "ASJ1" }
+
+    let engine: Engine
+    let bytes: [UInt8]
     let module: Module
     let digest: [UInt8]
     let snapshot: ForkStoreSnapshot
@@ -1088,13 +1092,14 @@ private final class IndexedWasmKitFork {
     let length: UInt32
     let stack: UInt32
 
-    init(image: CInt, continuation: CInt) throws {
-        let bytes = try HeldWASIImage.readBytes(image)
+    init(image: CInt, continuation: CInt, engine: Engine) throws {
+        self.engine = engine
+        bytes = try HeldWASIImage.readBytes(image)
         digest = Array(SHA256.hash(data: Data(bytes)))
         module = try parseWasm(bytes: bytes)
-        // ASW1 identifies a WasmKit rewind frame followed by an ASFK store.
+        // An engine tag and three rewind words precede the shared ASFK store.
         let envelope = try HeldWASIImage.readBytes(continuation, limit: 16 + ForkStoreSnapshot.maximumWireSize)
-        guard envelope.count >= 16, envelope.prefix(4).elementsEqual("ASW1".utf8) else { throw POSIXError(.ENOEXEC) }
+        guard envelope.count >= 16, envelope.prefix(4).elementsEqual(engine.rawValue.utf8) else { throw POSIXError(.ENOEXEC) }
         func frame(_ offset: Int) -> UInt32 {
             envelope.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
         }
@@ -1105,7 +1110,7 @@ private final class IndexedWasmKitFork {
         try snapshot.validateAsyncifyRewind(data: data, length: length, stackPointer: stack)
     }
 
-    static func take() throws -> (IndexedWasmKitFork, [String])? {
+    static func take(engine: Engine) throws -> (IndexedWASIFork, [String])? {
         typealias Env = UnsafePointer<UnsafePointer<CChar>?>
         typealias Take = @convention(c) (UnsafeMutablePointer<UnsafeMutableRawPointer?>, UnsafeMutablePointer<Env?>) -> CInt
         guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_take_indexed_fork") else { return nil }
@@ -1115,7 +1120,7 @@ private final class IndexedWasmKitFork {
         if error == ESRCH || error == ENOENT { return nil }
         guard error == 0, let state else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
         let continuation = Unmanaged<Self>.fromOpaque(state).takeRetainedValue()
-        guard let env else { throw POSIXError(.EINVAL) }
+        guard continuation.engine == engine, let env else { throw POSIXError(.EINVAL) }
         var entries: [String] = []
         while let entry = env[entries.count] { entries.append(String(cString: entry)) }
         return (continuation, entries)
@@ -1127,7 +1132,7 @@ public func ashell_wasmkit_prepare_indexed_fork(_ image: CInt, _ continuation: C
                                                _ output: UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt {
     output.pointee = nil
     do {
-        let fork = try IndexedWasmKitFork(image: image, continuation: continuation)
+        let fork = try IndexedWASIFork(image: image, continuation: continuation, engine: .wasmKit)
         try ForkRun.validateIndexed(fork)
         output.pointee = Unmanaged.passRetained(fork).toOpaque()
         return 0
@@ -1137,7 +1142,7 @@ public func ashell_wasmkit_prepare_indexed_fork(_ image: CInt, _ continuation: C
 
 @_cdecl("ashell_wasmkit_release_indexed_fork")
 public func ashell_wasmkit_release_indexed_fork(_ state: UnsafeMutableRawPointer) {
-    Unmanaged<IndexedWasmKitFork>.fromOpaque(state).release()
+    Unmanaged<IndexedWASIFork>.fromOpaque(state).release()
 }
 
 private struct HeldWASIImage {
@@ -1212,17 +1217,29 @@ private final class JSCWASICommand {
     private let context: JSContext
     private let result: Result
 
-    init(bytes: [UInt8], wasi: WASIBridgeToHost) throws {
-        let module = try parseWasm(bytes: bytes)
-        try module.validateWASICommandShape()
+    init(bytes: [UInt8], wasi: WASIBridgeToHost, continuation: IndexedWASIFork? = nil) throws {
+        let module: Module
+        if let continuation {
+            module = continuation.module
+            try module.validateIndexedForkProjection()
+        } else {
+            module = try parseWasm(bytes: bytes)
+            try module.validateWASICommandShape()
+        }
         let api = wasi.wasiHostModules(JSCGuestMemory.self)["wasi_snapshot_preview1"]!.functions
         for item in module.imports {
             guard case .function(let index) = item.descriptor, Int(index) < module.types.count else {
                 throw POSIXError(.ENOEXEC)
             }
             let actual = module.types[Int(index)]
-            let expected = item.module == "wasi_snapshot_preview1" ? api[item.name]?.type :
-                item.module == "ashell_v1" && item.name == "process_has_cwd" ? FunctionType(parameters: [], results: [.i32]) : nil
+            let expected: FunctionType?
+            switch (item.module, item.name) {
+            case ("wasi_snapshot_preview1", _): expected = api[item.name]?.type
+            case ("ashell_v1", "process_has_cwd"): expected = FunctionType(parameters: [], results: [.i32])
+            case ("ashell_v1", "process_fork") where continuation != nil:
+                expected = FunctionType(parameters: [.i32, .i32], results: [.i32])
+            default: expected = nil
+            }
             guard actual == expected else { throw POSIXError(.ENOEXEC) }
         }
         guard let context = JSContext() else { throw POSIXError(.ENOTSUP) }
@@ -1260,18 +1277,25 @@ private final class JSCWASICommand {
         }
         context.setObject(call, forKeyedSubscript: "nativeWasi" as NSString)
         context.setObject(wasi.hasProcessWorkingDirectory, forKeyedSubscript: "hasCwd" as NSString)
-        let js = context.jsGlobalContextRef
-        var exception: JSValueRef?
-        guard let source = JSObjectMakeTypedArray(js, kJSTypedArrayTypeUint8Array, bytes.count, &exception), exception == nil,
-              let destination = JSObjectGetTypedArrayBytesPtr(js, source, &exception), exception == nil else {
-            throw POSIXError(.ENOMEM)
-        }
-        bytes.withUnsafeBytes { destination.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
-        context.setObject(JSValue(jsValueRef: source, in: context), forKeyedSubscript: "imageBytes" as NSString)
+        try bytes.withUnsafeBytes { try Self.setBytes($0, named: "imageBytes", in: context) }
         context.evaluateScript("""
             const image = new WebAssembly.Module(imageBytes);
             imageBytes = undefined;
             let instance;
+            let rewindFrame;
+            let rewound = false;
+            const ashell = {
+                process_has_cwd: () => hasCwd ? 1 : 0,
+                process_fork(data, length) {
+                    if (!rewindFrame || rewound) return -58;
+                    const exp = instance.exports;
+                    if ((data >>> 0) !== rewindFrame[0] || (length >>> 0) !== rewindFrame[1] || exp.asyncify_get_state() !== 2)
+                        throw new Error("Indexed fork rewind call does not match");
+                    exp.asyncify_stop_rewind();
+                    rewound = true;
+                    return 0;
+                },
+            };
             const names = WebAssembly.Module.imports(image).filter(item => item.module === 'wasi_snapshot_preview1');
             const imports = Object.fromEntries(names.map(({name}) => [name, (...args) => {
                 const values = args.map(v => String(typeof v === 'bigint' ? BigInt.asUintN(64, v) : v >>> 0));
@@ -1281,14 +1305,83 @@ private final class JSCWASICommand {
                 return code;
             }]));
             instance = new WebAssembly.Instance(image, {
-                wasi_snapshot_preview1: imports, ashell_v1: {process_has_cwd: () => hasCwd ? 1 : 0},
+                wasi_snapshot_preview1: imports, ashell_v1: ashell,
             });
+            """)
+        if let error = result.exception { throw JavaScriptError(description: error) }
+        if let continuation { try restore(continuation) }
+    }
+
+    private static func setBytes(_ bytes: UnsafeRawBufferPointer, named name: String, in context: JSContext) throws {
+        let js = context.jsGlobalContextRef
+        var exception: JSValueRef?
+        guard let array = JSObjectMakeTypedArray(js, kJSTypedArrayTypeUint8Array, bytes.count, &exception), exception == nil else {
+            throw POSIXError(.ENOMEM)
+        }
+        if let base = bytes.baseAddress, !bytes.isEmpty {
+            guard let target = JSObjectGetTypedArrayBytesPtr(js, array, &exception), exception == nil else { throw POSIXError(.ENOMEM) }
+            target.copyMemory(from: base, byteCount: bytes.count)
+        }
+        context.setObject(JSValue(jsValueRef: array, in: context), forKeyedSubscript: name as NSString)
+    }
+
+    private func restore(_ continuation: IndexedWASIFork) throws {
+        try continuation.snapshot.withProjection { memory, globals, tables in
+            try Self.setBytes(memory, named: "forkMemory", in: context)
+            let values = try globals.map { value -> String in
+                switch value {
+                case .i32(let bits): String(bits)
+                case .i64(let bits): String(bits)
+                default: throw POSIXError(.ENOEXEC)
+                }
+            }
+            context.setObject(values, forKeyedSubscript: "forkGlobals" as NSString)
+            context.setObject(tables.map { $0.map { $0 ?? -1 } }, forKeyedSubscript: "forkTables" as NSString)
+        }
+        context.setObject([continuation.data, continuation.length, continuation.stack], forKeyedSubscript: "forkFrame" as NSString)
+        context.evaluateScript("""
+            {
+                const exp = instance.exports;
+                const prefix = "__ashell_fork_v1_";
+                const mem = exp[prefix + "memory"];
+                if (!(mem instanceof WebAssembly.Memory) || mem !== exp.memory || mem.buffer.byteLength > forkMemory.length)
+                    throw new Error("Indexed fork memory shape differs");
+                mem.grow((forkMemory.length - mem.buffer.byteLength) / 65536);
+                new Uint8Array(mem.buffer).set(forkMemory);
+                const at = name => Number(name.slice(prefix.length + 1));
+                const names = tag => Object.keys(exp).filter(n => n.startsWith(prefix + tag) && /^\\d+$/.test(n.slice(prefix.length + 1)))
+                    .sort((a, b) => at(a) - at(b));
+                const globalNames = names("g"), tableNames = names("t");
+                if (globalNames.length !== forkGlobals.length || tableNames.length !== forkTables.length)
+                    throw new Error("Indexed fork resource shape differs");
+                globalNames.forEach((name, i) => {
+                    const target = exp[name];
+                    target.value = typeof target.value === "bigint" ? BigInt.asIntN(64, BigInt(forkGlobals[i])) : Number(forkGlobals[i]) | 0;
+                });
+                tableNames.forEach((name, i) => {
+                    const target = exp[name], entries = forkTables[i];
+                    if (target.length > entries.length) throw new Error("Indexed fork table would shrink");
+                    target.grow(entries.length - target.length);
+                    entries.forEach((index, slot) => target.set(slot, index < 0 ? null : exp[prefix + "f" + index]));
+                });
+                exp.__stack_pointer.value = forkFrame[2] | 0;
+                rewindFrame = forkFrame;
+                forkMemory = forkGlobals = forkTables = forkFrame = undefined;
+            }
             """)
         if let error = result.exception { throw JavaScriptError(description: error) }
     }
 
     func run() throws -> Int32 {
-        context.evaluateScript("instance.exports._start();")
+        context.evaluateScript("""
+            if (rewindFrame) instance.exports.asyncify_start_rewind(rewindFrame[0]);
+            instance.exports._start();
+            """)
+        // proc_exit raises the sentinel JS exception to stop _start. Confirm
+        // that it was reached on the resumed branch before accepting status.
+        if context.evaluateScript("rewindFrame && !rewound")?.toBool() == true {
+            throw JavaScriptError(description: "Indexed fork rewind was not consumed")
+        }
         if let code = result.exitCode { return Int32(bitPattern: code) }
         if let error = result.exception { throw JavaScriptError(description: error) }
         return 0
@@ -1310,19 +1403,40 @@ public func ashell_wasm_jsc_validate(_ fd: CInt) -> CInt {
     catch { return ENOEXEC }
 }
 
+@_cdecl("ashell_wasm_jsc_prepare_indexed_fork")
+public func ashell_wasm_jsc_prepare_indexed_fork(_ image: CInt, _ continuation: CInt,
+                                                _ output: UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt {
+    output.pointee = nil
+    do {
+        let fork = try IndexedWASIFork(image: image, continuation: continuation, engine: .javaScriptCore)
+        try ForkRun.validateIndexed(fork)
+        let wasi = try WASIBridgeToHost(args: [], environmentEntries: [], fileSystemOptions: .hostForCommandThread())
+        try wasi.runAndClose { wasi in
+            _ = try JSCWASICommand(bytes: fork.bytes, wasi: wasi, continuation: fork)
+        }
+        output.pointee = Unmanaged.passRetained(fork).toOpaque()
+        return 0
+    } catch let error as POSIXError { return error.code.rawValue }
+    catch { return ENOEXEC }
+}
+
 @_cdecl("ashell_wasm_jsc")
 public func ashell_wasm_jsc(argc: CInt, argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> CInt {
     do {
-        guard let arguments = convertCArguments(argc: argc, argv: argv), !arguments.isEmpty,
-              let held = try HeldWASIImage.take() else { throw POSIXError(.EINVAL) }
-        let processes = try ProcessBridge.make(directory: FileManager().currentDirectoryPath, environment: held.environment,
+        guard let arguments = convertCArguments(argc: argc, argv: argv), !arguments.isEmpty else { throw POSIXError(.EINVAL) }
+        let indexed = try IndexedWASIFork.take(engine: .javaScriptCore)
+        let held = indexed == nil ? try HeldWASIImage.take() : nil
+        guard let bytes = indexed?.0.bytes ?? held?.bytes, let environment = indexed?.1 ?? held?.environment else {
+            throw POSIXError(.EINVAL)
+        }
+        let processes = try ProcessBridge.make(directory: FileManager().currentDirectoryPath, environment: environment,
                                                needsSpawnDirectory: false) { defaults in
             guard defaults == .exact else { throw POSIXError(.EINVAL) }
-            return try WASIBridgeToHost(args: arguments, environmentEntries: held.environment,
+            return try WASIBridgeToHost(args: arguments, environmentEntries: environment,
                                         fileSystemOptions: .hostForCommandThread())
         }
         defer { processes.finish() }
-        return try JSCWASICommand(bytes: held.bytes, wasi: processes.wasi).run()
+        return try JSCWASICommand(bytes: bytes, wasi: processes.wasi, continuation: indexed?.0).run()
     } catch {
         if let stderr = thread_stderr { fputs("wasm-jsc: \(error)\n", stderr) }
         return 126
@@ -1336,7 +1450,7 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
         return 0
     }
     do {
-        let indexed = try IndexedWasmKitFork.take()
+        let indexed = try IndexedWASIFork.take(engine: .wasmKit)
         let held = indexed == nil ? try HeldWASIImage.take() : nil
         let module: Module
         var arguments: [String]
