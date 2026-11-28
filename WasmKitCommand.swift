@@ -84,6 +84,7 @@ private final class ForkPrelude {
     let wasi: WASIBridgeToHost
     var aliases: [UInt32: UInt32] = [:]
     var closed: Set<UInt32> = []
+    var flagChanges: [UInt32: Int32] = [:]
     var admitted: pid_t?
     var execError: Int32 = -58
 
@@ -96,13 +97,30 @@ private final class ForkPrelude {
 
     func duplicate(_ source: UInt32, to target: UInt32) throws {
         guard let original = descriptor(source) else { throw WASIAbi.Errno.EBADF }
+        guard source != target else { return }
         aliases[target] = original
         closed.remove(target)
+        flagChanges[target] = 0
+    }
+
+    func descriptorFlags(_ fd: UInt32, value: Int32) throws -> Int32 {
+        guard let original = descriptor(fd) else { throw WASIAbi.Errno.EBADF }
+        switch value {
+        case -1:
+            if let changed = flagChanges[fd] { return changed }
+            return try wasi.processDescriptorFlags(original, value: -1)
+        case 0, 1:
+            flagChanges[fd] = value
+            return 0
+        default:
+            throw WASIAbi.Errno.EINVAL
+        }
     }
 
     func close(_ fd: UInt32) -> UInt32 {
         guard descriptor(fd) != nil else { return UInt32(WASIAbi.Errno.EBADF.rawValue) }
         aliases.removeValue(forKey: fd)
+        flagChanges.removeValue(forKey: fd)
         closed.insert(fd)
         return 0
     }
@@ -236,6 +254,17 @@ private final class ProcessBridge {
                     self.write(pair.read, to: memory, at: output)
                     self.write(pair.write, to: memory, at: output + 4)
                     return 0
+                }
+            }
+        })
+        imports.define(module: "ashell_v1", name: "process_fd_flags",
+                       Function(store: store, parameters: [.i32, .i32], results: [.i32]) { caller, args in
+            self.call(caller: caller) { _ in
+                let slot = args[0].i32, value = Int32(bitPattern: args[1].i32)
+                guard slot <= UInt32(Int32.max) else { throw WASIAbi.Errno.EBADF }
+                if let prelude { return try prelude.descriptorFlags(slot, value: value) }
+                return try Self.withoutCancellation {
+                    try self.wasi.processDescriptorFlags(slot, value: value)
                 }
             }
         })
