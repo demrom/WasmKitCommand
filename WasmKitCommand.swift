@@ -163,11 +163,41 @@ private final class ProcessBridge {
                      wasi: () throws -> WASIBridgeToHost) throws -> ProcessBridge {
         try withoutCancellation {
             let cleanup = try ThreadCleanup.current()
-            let bridge = ProcessBridge(wasi: try wasi(), directory: directory, environment: environment)
+            let guest = try wasi()
+            do { try installWorkerDescriptors(in: guest) }
+            catch {
+                try? guest.close()
+                throw error
+            }
+            let bridge = ProcessBridge(wasi: guest, directory: directory, environment: environment)
             cleanup.active.append(bridge)
             bridge.threadCleanup = cleanup
             return bridge
         }
+    }
+
+    private static func installWorkerDescriptors(in wasi: WASIBridgeToHost) throws {
+        typealias Take = @convention(c) (UnsafeMutableRawPointer?, Int, UnsafeMutablePointer<Int>) -> CInt
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_take_process_descriptors") else { return }
+        let take = unsafeBitCast(symbol, to: Take.self)
+        let capacity = 256
+        // herdr_process_descriptor contains three Darwin C ints, in order: fd, slot, flags.
+        var entries = [CInt](repeating: -1, count: capacity * 3)
+        var count = 0
+        let result = entries.withUnsafeMutableBytes { take($0.baseAddress, capacity, &count) }
+        if result == ESRCH { return }  // Existing top-level invocations have no typed lane.
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EIO) }
+        precondition(count <= capacity && count >= 0)
+        defer { for index in 0..<count { _ = close(entries[index * 3]) } }
+        let snapshot = try (0..<count).map { index -> WASIBridgeToHost.InheritedDescriptor in
+            let base = index * 3
+            let flags = entries[base + 2]
+            guard let slot = UInt32(exactly: entries[base + 1]), flags & ~FD_CLOEXEC == 0 else {
+                throw POSIXError(.EINVAL)
+            }
+            return .init(descriptor: entries[base], slot: slot, closeOnExec: flags & FD_CLOEXEC != 0)
+        }
+        try wasi.installInheritedProcessDescriptors(snapshot)
     }
 
     func link(to imports: inout Imports, store: Store, prelude: ForkPrelude? = nil) {
