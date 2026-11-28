@@ -9,6 +9,7 @@ internal import WasmKitWASI
 @_spi(WASIPlatform) internal import WASI
 internal import WAT
 import Foundation
+import JavaScriptCore
 internal import SystemPackage
 import ios_system
 
@@ -1033,7 +1034,7 @@ private final class ForkRun {
 }
 
 private struct HeldWASIImage {
-    let module: Module
+    let bytes: [UInt8]
     let environment: [String]
 
     static func take() throws -> Self? {
@@ -1051,10 +1052,14 @@ private struct HeldWASIImage {
         while let entry = env[entries.count] {
             entries.append(String(cString: entry))
         }
-        return try Self(module: readModule(fd), environment: entries)
+        return try Self(bytes: readBytes(fd), environment: entries)
     }
 
     fileprivate static func readModule(_ fd: CInt) throws -> Module {
+        try parseWasm(bytes: readBytes(fd))
+    }
+
+    fileprivate static func readBytes(_ fd: CInt) throws -> [UInt8] {
         var image = stat()
         guard fstat(fd, &image) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard (image.st_mode & S_IFMT) == S_IFREG, image.st_size > 0 else { throw POSIXError(.ENOEXEC) }
@@ -1070,7 +1075,150 @@ private struct HeldWASIImage {
                 offset += count
             }
         }
-        return try parseWasm(bytes: bytes)
+        return bytes
+    }
+}
+
+private struct JSCGuestMemory: GuestMemory {
+    let bytes: UnsafeMutableRawBufferPointer
+
+    func withUnsafeMutableBufferPointer<T>(offset: UInt, count: Int,
+        _ body: (UnsafeMutableRawBufferPointer) throws -> T) rethrows -> T {
+        // Same bounds contract as WasmKit.Memory. Never expose bytes outside
+        // the current guest's linear memory, including on a bad iovec.
+        precondition(count >= 0 && count <= bytes.count && offset <= UInt(bytes.count - count))
+        let start = Int(offset)
+        return try body(UnsafeMutableRawBufferPointer(rebasing: bytes[start..<start + count]))
+    }
+}
+
+private final class JSCWASICommand {
+    private struct JavaScriptError: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private final class Result {
+        var exception: String?
+        var exitCode: UInt32?
+    }
+
+    private let context: JSContext
+    private let result: Result
+
+    init(bytes: [UInt8], wasi: WASIBridgeToHost) throws {
+        let module = try parseWasm(bytes: bytes)
+        try module.validateWASICommandShape()
+        let api = wasi.wasiHostModules(JSCGuestMemory.self)["wasi_snapshot_preview1"]!.functions
+        for item in module.imports {
+            guard case .function(let index) = item.descriptor, Int(index) < module.types.count else {
+                throw POSIXError(.ENOEXEC)
+            }
+            let actual = module.types[Int(index)]
+            let expected = item.module == "wasi_snapshot_preview1" ? api[item.name]?.type :
+                item.module == "ashell_v1" && item.name == "process_has_cwd" ? FunctionType(parameters: [], results: [.i32]) : nil
+            guard actual == expected else { throw POSIXError(.ENOEXEC) }
+        }
+        guard let context = JSContext() else { throw POSIXError(.ENOTSUP) }
+        let result = Result()
+        self.context = context
+        self.result = result
+        context.exceptionHandler = { _, error in result.exception = error?.toString() }
+        let call: @convention(block) (String, JSValue, [String]) -> Int32 = { name, view, arguments in
+            guard let function = api[name], function.type.parameters.count == arguments.count else { return -1 }
+            let values: [Value] = zip(function.type.parameters, arguments).compactMap { type, argument in
+                switch type {
+                case .i32: return UInt32(argument).map(Value.i32)
+                case .i64: return UInt64(argument).map(Value.i64)
+                default: return nil
+                }
+            }
+            guard values.count == arguments.count else { return -1 }
+            let js = view.context.jsGlobalContextRef
+            var exception: JSValueRef?
+            guard let buffer = JSValueToObject(js, view.jsValueRef, &exception), exception == nil else { return -1 }
+            let count = JSObjectGetTypedArrayByteLength(js, buffer, &exception)
+            guard exception == nil, let base = JSObjectGetTypedArrayBytesPtr(js, buffer, &exception), exception == nil else { return -1 }
+            // A Uint8Array view is supported even when retrieving the direct
+            // ArrayBuffer backing for WebAssembly.Memory is refused. Do not
+            // call any JavaScriptCore API while that temporary pointer is live.
+            do {
+                let memory = JSCGuestMemory(bytes: UnsafeMutableRawBufferPointer(start: base, count: count))
+                let returned = try function.implementation(memory, values)
+                if returned.count == 1, case .i32(let code) = returned[0] { return Int32(bitPattern: code) }
+                return returned.isEmpty ? 0 : -1
+            } catch let exit as WASIExitCode {
+                result.exitCode = exit.code
+                return -1
+            } catch { return -1 }
+        }
+        context.setObject(call, forKeyedSubscript: "nativeWasi" as NSString)
+        context.setObject(wasi.hasProcessWorkingDirectory, forKeyedSubscript: "hasCwd" as NSString)
+        let js = context.jsGlobalContextRef
+        var exception: JSValueRef?
+        guard let source = JSObjectMakeTypedArray(js, kJSTypedArrayTypeUint8Array, bytes.count, &exception), exception == nil,
+              let destination = JSObjectGetTypedArrayBytesPtr(js, source, &exception), exception == nil else {
+            throw POSIXError(.ENOMEM)
+        }
+        bytes.withUnsafeBytes { destination.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        context.setObject(JSValue(jsValueRef: source, in: context), forKeyedSubscript: "imageBytes" as NSString)
+        context.evaluateScript("""
+            const image = new WebAssembly.Module(imageBytes);
+            imageBytes = undefined;
+            let instance;
+            const names = WebAssembly.Module.imports(image).filter(item => item.module === 'wasi_snapshot_preview1');
+            const imports = Object.fromEntries(names.map(({name}) => [name, (...args) => {
+                const values = args.map(v => String(typeof v === 'bigint' ? BigInt.asUintN(64, v) : v >>> 0));
+                const view = new Uint8Array(instance.exports.memory.buffer);
+                const code = nativeWasi(name, view, values);
+                if (code === -1) throw new Error('WASI import ended: ' + name);
+                return code;
+            }]));
+            instance = new WebAssembly.Instance(image, {
+                wasi_snapshot_preview1: imports, ashell_v1: {process_has_cwd: () => hasCwd ? 1 : 0},
+            });
+            """)
+        if let error = result.exception { throw JavaScriptError(description: error) }
+    }
+
+    func run() throws -> Int32 {
+        context.evaluateScript("instance.exports._start();")
+        if let code = result.exitCode { return Int32(bitPattern: code) }
+        if let error = result.exception { throw JavaScriptError(description: error) }
+        return 0
+    }
+}
+
+// Both entries are loaded by name from the fixed framework, never from the
+// guest executable path. Preflight cannot enter guest or imported code.
+@_cdecl("ashell_wasm_jsc_validate")
+public func ashell_wasm_jsc_validate(_ fd: CInt) -> CInt {
+    do {
+        let bytes = try HeldWASIImage.readBytes(fd)
+        let wasi = try WASIBridgeToHost(args: [], environmentEntries: [], fileSystemOptions: .hostForCommandThread())
+        return try wasi.runAndClose { wasi in
+            _ = try JSCWASICommand(bytes: bytes, wasi: wasi)
+            return 0
+        }
+    } catch let error as POSIXError { return error.code.rawValue }
+    catch { return ENOEXEC }
+}
+
+@_cdecl("ashell_wasm_jsc")
+public func ashell_wasm_jsc(argc: CInt, argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> CInt {
+    do {
+        guard let arguments = convertCArguments(argc: argc, argv: argv), !arguments.isEmpty,
+              let held = try HeldWASIImage.take() else { throw POSIXError(.EINVAL) }
+        let processes = try ProcessBridge.make(directory: FileManager().currentDirectoryPath, environment: held.environment,
+                                               needsSpawnDirectory: false) { defaults in
+            guard defaults == .exact else { throw POSIXError(.EINVAL) }
+            return try WASIBridgeToHost(args: arguments, environmentEntries: held.environment,
+                                        fileSystemOptions: .hostForCommandThread())
+        }
+        defer { processes.finish() }
+        return try JSCWASICommand(bytes: held.bytes, wasi: processes.wasi).run()
+    } catch {
+        if let stderr = thread_stderr { fputs("wasm-jsc: \(error)\n", stderr) }
+        return 126
     }
 }
 
@@ -1087,7 +1235,7 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
         let environment: [String]
         if let held {
             guard !args.isEmpty else { throw POSIXError(.EINVAL) }
-            module = held.module
+            module = try parseWasm(bytes: held.bytes)
             arguments = args
             environment = held.environment
         } else {
