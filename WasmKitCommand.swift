@@ -134,6 +134,13 @@ private final class ForkPrelude {
 
 private struct ForkAdmission: Error {}
 private struct ExecReady: Error {}
+private struct NativeExecReady: Error {}
+
+private protocol ProcessGuestMemory: GuestMemory {
+    var byteCount: Int { get }
+}
+
+extension Memory: ProcessGuestMemory {}
 
 private final class RegisteredWASIChild {
     typealias Vector = UnsafePointer<UnsafePointer<CChar>?>?
@@ -170,6 +177,23 @@ private final class RegisteredWASIChild {
         }
         let name = fork == nil ? "herdr_worker_prepare_registered_child" : "herdr_host_prepare_indexed_fork"
         guard symbols.count == 4, let prepare = dlsym(global, name) else { throw POSIXError(.ENOTSUP) }
+        var handle: UnsafeMutableRawPointer?
+        let error = try withEncoded(argv: argv, env: env, descriptors: descriptors) { args, environment, records, metadata in
+            if let fork {
+                return unsafeBitCast(prepare, to: PrepareFork.self)(fork.scope, args,
+                    cwd, executable, fork.snapshot, environment,
+                    records.baseAddress, descriptors.count, metadata.baseAddress, metadata.count, &handle)
+            }
+            return unsafeBitCast(prepare, to: Prepare.self)("wasmkit", args,
+                cwd, executable, environment,
+                records.baseAddress, descriptors.count, metadata.baseAddress, metadata.count, &handle)
+        }
+        guard error == 0, let handle else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+        return Self(handle: handle, symbols: symbols)
+    }
+
+    static func withEncoded<Result>(argv: [String], env: [String], descriptors: [WASIBridgeToHost.InheritedDescriptor],
+                                    _ use: (Vector, Vector, UnsafeRawBufferPointer, UnsafeRawBufferPointer) -> Result) throws -> Result {
         var records: [CInt] = []
         var metadata = Data()
         func append(_ record: CInt) {
@@ -202,26 +226,18 @@ private final class RegisteredWASIChild {
         guard !args.contains(nil), !environment.contains(nil) else { throw POSIXError(.ENOMEM) }
         let argv = args.map { UnsafePointer($0!) } as [UnsafePointer<CChar>?]
         let envp = environment.map { UnsafePointer($0!) } as [UnsafePointer<CChar>?]
-        var handle: UnsafeMutableRawPointer?
-        let error = (argv + [nil]).withUnsafeBufferPointer { args in
+        return (argv + [nil]).withUnsafeBufferPointer { args in
             (envp + [nil]).withUnsafeBufferPointer { environment in
                 records.withUnsafeBytes { records in
-                    metadata.withUnsafeBytes { metadata in
-                        if let fork {
-                            return unsafeBitCast(prepare, to: PrepareFork.self)(fork.scope, args.baseAddress,
-                                cwd, executable, fork.snapshot, environment.baseAddress,
-                                records.baseAddress, descriptors.count, metadata.baseAddress, metadata.count, &handle)
-                        }
-                        return unsafeBitCast(prepare, to: Prepare.self)("wasmkit", args.baseAddress,
-                            cwd, executable, environment.baseAddress,
-                            records.baseAddress, descriptors.count, metadata.baseAddress, metadata.count, &handle)
-                    }
+                    metadata.withUnsafeBytes { metadata in use(args.baseAddress, environment.baseAddress, records, metadata) }
                 }
             }
         }
-        guard error == 0, let handle else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
-        return Self(handle: handle, symbols: symbols)
     }
+}
+
+private enum ProcessControl: Int32 {
+    case getPID, getParentPID, getGroup, setGroup, getSession, setSession, signal
 }
 
 private final class ProcessBridge {
@@ -410,6 +426,11 @@ private final class ProcessBridge {
         })
         imports.define(module: "ashell_v1", name: "process_spawn",
                        Function(store: store, parameters: Array(repeating: .i32, count: 10), results: [.i32]) { caller, args in
+            if prelude == nil && args[8].i32 & 4 != 0 {
+                let values = self.call(caller: caller) { try self.prepareNativeExec(memory: $0, arguments: args.map(\.i32)) }
+                if values[0].i32 == 0 { throw NativeExecReady() }
+                return values
+            }
             let values = self.call(caller: caller) { try self.spawn(memory: $0, arguments: args.map(\.i32), prelude: prelude) }
             if let prelude {
                 if prelude.admitted != nil { throw ForkAdmission() }
@@ -430,6 +451,11 @@ private final class ProcessBridge {
                 guard prelude == nil else { throw ABIError.unsupported }
                 return try self.kill(child: Int32(bitPattern: args[0].i32), signal: Int32(bitPattern: args[1].i32))
             }
+        })
+        imports.define(module: "ashell_v1", name: "process_control",
+                       Function(store: store, parameters: [.i32, .i32, .i32], results: [.i32]) { _, args in
+            let value = prelude == nil ? self.control(arguments: args.map(\.i32)) : self.wasiError(ENOTSUP)
+            return [.i32(UInt32(bitPattern: value))]
         })
         imports.define(module: "ashell_v1", name: "process_pipe",
                        Function(store: store, parameters: [.i32], results: [.i32]) { caller, args in
@@ -475,37 +501,37 @@ private final class ProcessBridge {
     }
 
     func changeDirectory(caller: borrowing Caller, slot: UInt32, data: UInt32, length: UInt32) -> [Value] {
-        self.call(caller: caller) { memory in
-            let path = try self.string(memory, offset: data, length: Int(length))
-            return try Self.withoutCancellation {
-                try self.wasi.changeProcessDirectory(directory: slot, path: path)
-                return 0
-            }
+        self.call(caller: caller) { try self.changeDirectory(memory: $0, slot: slot, data: data, length: length) }
+    }
+
+    func changeDirectory(memory: any ProcessGuestMemory, slot: UInt32, data: UInt32, length: UInt32) throws -> Int32 {
+        let path = try string(memory, offset: data, length: Int(length))
+        return try Self.withoutCancellation {
+            try wasi.changeProcessDirectory(directory: slot, path: path)
+            return 0
         }
     }
 
-    func prepareExec(caller: borrowing Caller, arguments: [UInt32],
-                     admit: (Module, WASIBridgeToHost) throws -> Void) -> [Value] {
-        self.call(caller: caller) { memory in
+    func prepareExec(memory: any ProcessGuestMemory, arguments: [UInt32],
+                     admit: ([UInt8], WASIBridgeToHost) throws -> Void) throws -> Int32 {
             guard self.preparedImage == nil, arguments[4] != 0 else { throw ABIError.invalid }
             let path = try self.string(memory, offset: arguments[1], length: Int(arguments[2]))
             let argv = try self.vector(memory, offset: arguments[3], count: Int(arguments[4]))
             let envp = try self.vector(memory, offset: arguments[5], count: Int(arguments[6]))
             try Self.withoutCancellation {
-                let module = try self.wasi.withProcessExecutable(directory: arguments[0], path: path) { fd in
-                    do { return try parseWasm(fileHandle: fd) }
+                let bytes = try self.wasi.withProcessExecutable(directory: arguments[0], path: path) { fd in
+                    do { return try HeldWASIImage.readBytes(fd) }
                     catch { throw WASIAbi.Errno.ENOEXEC }
                 }
                 let next = try self.wasi.makeProcessExecBridge(args: argv, environmentEntries: envp)
-                do { try admit(module, next) }
+                do { try admit(bytes, next) }
                 catch {
                     try? next.close()
                     throw WASIAbi.Errno.ENOEXEC
                 }
                 self.preparedImage = (next, envp)
             }
-            return 0 // Converted to a Swift unwind by the import; not returned to the guest.
-        }
+            return 0 // The engine unwinds; success cannot return to the guest.
     }
 
     func commitExec() {
@@ -519,35 +545,39 @@ private final class ProcessBridge {
         }
     }
 
-    private func call(caller: borrowing Caller, _ body: (Memory) throws -> Int32) -> [Value] {
+    func call(caller: borrowing Caller, _ body: (Memory) throws -> Int32) -> [Value] {
         guard let memory = caller.instance?.exports[memory: "memory"] else { return [.i32(UInt32(bitPattern: -21))] }
-        do { return [.i32(UInt32(bitPattern: try body(memory)))] }
-        catch let error as ABIError { return [.i32(UInt32(bitPattern: -error.rawValue))] }
-        catch let error as WASIAbi.Errno { return [.i32(UInt32(bitPattern: -Int32(error.rawValue)))] }
-        catch let error as POSIXError { return [.i32(UInt32(bitPattern: wasiError(error.code.rawValue)))] }
-        catch { return [.i32(UInt32(bitPattern: -29))] }
+        return [.i32(UInt32(bitPattern: abiResult { try body(memory) }))]
     }
 
-    private func check(_ memory: Memory, offset: UInt32, length: Int) throws {
+    func abiResult(_ body: () throws -> Int32) -> Int32 {
+        do { return try body() }
+        catch let error as ABIError { return -error.rawValue }
+        catch let error as WASIAbi.Errno { return -Int32(error.rawValue) }
+        catch let error as POSIXError { return wasiError(error.code.rawValue) }
+        catch { return -29 }
+    }
+
+    private func check(_ memory: any ProcessGuestMemory, offset: UInt32, length: Int) throws {
         guard Int(offset) + length <= memory.byteCount else { throw ABIError.fault }
     }
 
-    private func string(_ memory: Memory, offset: UInt32, length: Int) throws -> String {
+    private func string(_ memory: any ProcessGuestMemory, offset: UInt32, length: Int) throws -> String {
         try check(memory, offset: offset, length: length)
         guard length <= maxBytes else { throw ABIError.tooBig }
         if length == 0 { return "" }
-        return try memory.withUnsafeBufferPointer(offset: UInt(offset), count: length) { bytes in
+        return try memory.withUnsafeMutableBufferPointer(offset: UInt(offset), count: length) { bytes in
             guard !bytes.contains(0) else { throw ABIError.invalid }
             guard let value = String(bytes: bytes, encoding: .utf8) else { throw ABIError.encoding }
             return value
         }
     }
 
-    private func vector(_ memory: Memory, offset: UInt32, count: Int) throws -> [String] {
+    private func vector(_ memory: any ProcessGuestMemory, offset: UInt32, count: Int) throws -> [String] {
         guard count <= 4096 else { throw ABIError.tooBig }
         try check(memory, offset: offset, length: count * 8)
         if count == 0 { return [] }
-        let slices = memory.withUnsafeBufferPointer(offset: UInt(offset), count: count * 8) { bytes in
+        let slices = memory.withUnsafeMutableBufferPointer(offset: UInt(offset), count: count * 8) { bytes in
             (0..<count).map { index in
                 (UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: index * 8, as: UInt32.self)),
                  Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: index * 8 + 4, as: UInt32.self))))
@@ -561,7 +591,7 @@ private final class ProcessBridge {
         }
     }
 
-    private func write(_ value: Int32, to memory: Memory, at output: UInt32) {
+    private func write(_ value: Int32, to memory: any ProcessGuestMemory, at output: UInt32) {
         withUnsafeBytes(of: value.littleEndian) { bytes in
             memory.withUnsafeMutableBufferPointer(offset: UInt(output), count: 4) { $0.copyMemory(from: bytes) }
         }
@@ -601,6 +631,29 @@ private final class ProcessBridge {
         return try (0..<3).map { (target: UInt32) in
             guard !closed.contains(target) else { throw ABIError.unsupported }
             return aliases[target] ?? target
+        }
+    }
+
+    func prepareNativeExec(memory: any ProcessGuestMemory, arguments: [UInt32]) throws -> Int32 {
+        let flags = arguments[8]
+        guard flags == 5, arguments[7] == 0 else { throw ABIError.unsupported }
+        let image = try string(memory, offset: arguments[0], length: Int(arguments[1]))
+        let argv = try vector(memory, offset: arguments[2], count: Int(arguments[3]))
+        let env = try vector(memory, offset: arguments[4], count: Int(arguments[5]))
+        guard !image.isEmpty, !image.contains("/"), !argv.isEmpty else { throw ABIError.invalid }
+        typealias Prepare = @convention(c) (UnsafePointer<CChar>, RegisteredWASIChild.Vector, RegisteredWASIChild.Vector,
+            UnsafeRawPointer?, Int, UnsafeRawPointer?, Int, CInt) -> CInt
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_prepare_native_exec") else {
+            throw ABIError.unsupported
+        }
+        return try Self.withoutCancellation {
+            try wasi.withProcessDescriptorSnapshot { descriptors, cwd in
+                let status = try RegisteredWASIChild.withEncoded(argv: argv, env: env, descriptors: descriptors) { args, env, records, metadata in
+                    unsafeBitCast(symbol, to: Prepare.self)(image, args, env, records.baseAddress, descriptors.count,
+                                                           metadata.baseAddress, metadata.count, cwd)
+                }
+                return status == 0 ? 0 : wasiError(status)
+            }
         }
     }
 
@@ -717,7 +770,7 @@ private final class ProcessBridge {
         }
     }
 
-    private func wait(memory: Memory, child: pid_t, flags: UInt32, output: UInt32) throws -> Int32 {
+    func wait(memory: any ProcessGuestMemory, child: pid_t, flags: UInt32, output: UInt32) throws -> Int32 {
         let peek = flags == 2
         guard peek || flags & ~1 == 0 else { throw ABIError.invalid }
         if !peek {
@@ -725,7 +778,17 @@ private final class ProcessBridge {
             try check(memory, offset: output, length: 4)
         }
         repeat {
-            let candidates = child == -1 ? children : (children.contains(child) ? [child] : [])
+            let candidates: Set<pid_t>
+            if child > 0 {
+                candidates = children.contains(child) ? [child] : []
+            } else if child == -1 {
+                candidates = children
+            } else {
+                guard child != .min else { throw ABIError.invalid }
+                let group = child == 0 ? brokerControl(.getGroup, target: 0, value: 0) : -child
+                if group < 0 { return wasiError(-group) }
+                candidates = Set(registered.keys.filter { brokerControl(.getGroup, target: $0, value: 0) == group })
+            }
             if candidates.isEmpty { return wasiError(ECHILD) }
             for candidate in candidates {
                 let (result, status, error) = Self.withoutCancellation {
@@ -745,7 +808,7 @@ private final class ProcessBridge {
                     return (result, status, error)
                 }
                 if result < 0 {
-                    if child == -1 && (error == ECHILD || error == ESRCH) { continue }
+                    if child <= 0 && (error == ECHILD || error == ESRCH) { continue }
                     return wasiError(error)
                 }
                 if result == 0 { continue }
@@ -758,11 +821,13 @@ private final class ProcessBridge {
         } while true
     }
 
-    private func kill(child: pid_t, signal: Int32) throws -> Int32 {
+    func kill(child: pid_t, signal: Int32) throws -> Int32 {
         guard (0..<65).contains(signal) else { throw ABIError.invalid }
-        guard child > 0 else { throw ABIError.unsupported }
-        guard children.contains(child) else { return wasiError(ESRCH) }
-        if registered[child] != nil { return signal == 0 ? 0 : wasiError(ENOTSUP) }
+        if child <= 0 || !children.contains(child) || registered[child] != nil {
+            guard [0, 1, 2, 3, 9, 15].contains(signal) else { throw ABIError.unsupported }
+            let result = brokerControl(.signal, target: child, value: signal)
+            return result < 0 ? wasiError(-result) : result
+        }
         // The allowed wasi-libc signals use the same numbers on Darwin.
         switch signal {
         case 0, 1, 2, 3, 9, 15:
@@ -825,17 +890,39 @@ private final class ProcessBridge {
         }
     }
 
+    private func openHostScope() -> UnsafeMutableRawPointer? {
+        if hostForkScope == nil {
+            typealias Scope = @convention(c) () -> UnsafeMutableRawPointer?
+            if let create = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_host_registered_scope") {
+                hostForkScope = unsafeBitCast(create, to: Scope.self)()
+            }
+        }
+        return hostForkScope
+    }
+
+    private func brokerControl(_ operation: ProcessControl, target: pid_t, value: Int32) -> Int32 {
+        Self.withoutCancellation {
+            let global = UnsafeMutableRawPointer(bitPattern: -2)
+            if let call = dlsym(global, "herdr_worker_process_control") {
+                typealias Worker = @convention(c) (Int32, pid_t, Int32) -> Int32
+                return unsafeBitCast(call, to: Worker.self)(operation.rawValue, target, value)
+            }
+            guard let call = dlsym(global, "herdr_host_process_control"), let scope = openHostScope() else { return -ENOTSUP }
+            typealias Host = @convention(c) (UnsafeMutableRawPointer, Int32, pid_t, Int32) -> Int32
+            return unsafeBitCast(call, to: Host.self)(scope, operation.rawValue, target, value)
+        }
+    }
+
+    func control(arguments: [UInt32]) -> Int32 {
+        guard let operation = ProcessControl(rawValue: Int32(bitPattern: arguments[0])), operation != .signal else { return wasiError(EINVAL) }
+        let result = brokerControl(operation, target: Int32(bitPattern: arguments[1]), value: Int32(bitPattern: arguments[2]))
+        return result < 0 ? wasiError(-result) : result
+    }
+
     func forkFromHost(image: [UInt8], checkpoint: [UInt8], argv: [String]) -> Int32 {
-        typealias Scope = @convention(c) () -> UnsafeMutableRawPointer?
-        let global = UnsafeMutableRawPointer(bitPattern: -2)
         do {
             return try Self.withoutCancellation {
-                if hostForkScope == nil {
-                    guard let create = dlsym(global, "herdr_host_registered_scope"),
-                          let scope = unsafeBitCast(create, to: Scope.self)() else { throw POSIXError(.ENOTSUP) }
-                    hostForkScope = scope
-                }
-                guard let scope = hostForkScope else { throw POSIXError(.ENOTSUP) }
+                guard let scope = openHostScope() else { throw POSIXError(.ENOTSUP) }
                 return try Self.withTemporaryBytes(image) { executable in
                     try Self.withTemporaryBytes(checkpoint) { snapshot in
                         try wasi.withProcessDescriptorSnapshot { entries, cwd in
@@ -1007,11 +1094,14 @@ private final class ForkRun {
         imports.define(module: "ashell_v1", name: "process_exec_at",
                        Function(store: store, parameters: Array(repeating: .i32, count: 7), results: [.i32]) { caller, args in
             guard self.entered, self.prelude == nil else { return [.i32(UInt32(bitPattern: -58))] }
-            let outcome = processes.prepareExec(caller: caller, arguments: args.map(\.i32)) { module, wasi in
-                let next = ForkRun()
-                let nextStore = Store(engine: engine)
-                let instance = try next.instantiate(module, store: nextStore, processes: processes, tty: tty, replacementWASI: wasi)
-                self.prepared = PreparedImage(module: module, store: nextStore, instance: instance, run: next)
+            let outcome = processes.call(caller: caller) { memory in
+                try processes.prepareExec(memory: memory, arguments: args.map(\.i32)) { bytes, wasi in
+                    let module = try parseWasm(bytes: bytes)
+                    let next = ForkRun()
+                    let nextStore = Store(engine: engine)
+                    let instance = try next.instantiate(module, store: nextStore, processes: processes, tty: tty, replacementWASI: wasi)
+                    self.prepared = PreparedImage(module: module, store: nextStore, instance: instance, run: next)
+                }
             }
             if self.prepared != nil { throw ExecReady() }
             return outcome
@@ -1088,6 +1178,7 @@ private final class ForkRun {
             let restore = pending
             pending = nil
             do { return try image.run.enter(image, processes: processes, tty: tty, continuation: restore) }
+            catch is NativeExecReady { return 0 }
             catch is ExecReady {
                 guard let next = image.run.prepared else { throw ExecReady() }
                 image.run.prepared = nil
@@ -1291,8 +1382,9 @@ private struct HeldWASIImage {
     }
 }
 
-private struct JSCGuestMemory: GuestMemory {
+private struct JSCGuestMemory: ProcessGuestMemory {
     let bytes: UnsafeMutableRawBufferPointer
+    var byteCount: Int { bytes.count }
 
     func withUnsafeMutableBufferPointer<T>(offset: UInt, count: Int,
         _ body: (UnsafeMutableRawBufferPointer) throws -> T) rethrows -> T {
@@ -1312,12 +1404,18 @@ private final class JSCWASICommand {
     private final class Result {
         var exception: String?
         var exitCode: UInt32?
+        var replacement: JSCWASICommand?
     }
 
+    private static let processArity = [
+        "process_has_cwd": 0, "process_fork": 2, "process_pipe": 1, "process_wait": 3,
+        "process_control": 3, "process_kill": 2, "process_dup2": 2, "process_fd_flags": 2,
+        "process_chdir_at": 3, "process_spawn": 10, "process_exec_at": 7,
+    ]
     private let context: JSContext
     private let result: Result
 
-    init(bytes: [UInt8], wasi: WASIBridgeToHost, continuation: IndexedWASIFork? = nil) throws {
+    init(bytes: [UInt8], wasi: WASIBridgeToHost, continuation: IndexedWASIFork? = nil, processes: ProcessBridge? = nil) throws {
         let module: Module
         if let continuation {
             module = continuation.module
@@ -1335,13 +1433,9 @@ private final class JSCWASICommand {
             let expected: FunctionType?
             switch (item.module, item.name) {
             case ("wasi_snapshot_preview1", _): expected = api[item.name]?.type
-            case ("ashell_v1", "process_has_cwd"): expected = FunctionType(parameters: [], results: [.i32])
-            case ("ashell_v1", "process_fork") where continuation != nil:
-                expected = FunctionType(parameters: [.i32, .i32], results: [.i32])
-            case ("ashell_v1", "process_pipe") where continuation != nil:
-                expected = FunctionType(parameters: [.i32], results: [.i32])
-            case ("ashell_v1", "process_wait") where continuation != nil:
-                expected = FunctionType(parameters: [.i32, .i32, .i32], results: [.i32])
+            case ("ashell_v1", "process_fork") where continuation == nil: expected = nil
+            case ("ashell_v1", _):
+                expected = Self.processArity[item.name].map { FunctionType(parameters: Array(repeating: .i32, count: $0), results: [.i32]) }
             default: expected = nil
             }
             guard actual == expected else { throw POSIXError(.ENOEXEC) }
@@ -1354,9 +1448,10 @@ private final class JSCWASICommand {
         let call: @convention(block) (String, JSValue, [String]) -> Int32 = { name, view, arguments in
             let function = api[name]
             let parameters: [ValueType]
-            if name == "ashell_v1.process_pipe" { parameters = [.i32] }
-            else if let function { parameters = function.type.parameters }
-            else { return -1 }
+            if let function { parameters = function.type.parameters }
+            else if name.hasPrefix("ashell_v1."), let count = Self.processArity[String(name.dropFirst(10))] {
+                parameters = Array(repeating: .i32, count: count)
+            } else { return -58 }
             guard parameters.count == arguments.count else { return -1 }
             let values: [Value] = zip(parameters, arguments).compactMap { type, argument in
                 switch type {
@@ -1377,17 +1472,43 @@ private final class JSCWASICommand {
             do {
                 let memory = JSCGuestMemory(bytes: UnsafeMutableRawBufferPointer(start: base, count: count))
                 guard let function else {
-                    let offset = UInt(values[0].i32)
-                    guard offset > 0, count >= 8, offset <= UInt(count - 8) else { return -21 }
-                    do {
-                        let pair = try wasi.createProcessPipe()
-                        memory.withUnsafeMutableBufferPointer(offset: offset, count: 8) { output in
-                            output.storeBytes(of: pair.read.littleEndian, as: Int32.self)
-                            output.storeBytes(of: pair.write.littleEndian, toByteOffset: 4, as: Int32.self)
+                    guard let processes else { return -58 }
+                    let args = values.map(\.i32)
+                    return processes.abiResult {
+                        switch name {
+                        case "ashell_v1.process_control": return processes.control(arguments: args)
+                        case "ashell_v1.process_kill":
+                            return try processes.kill(child: Int32(bitPattern: args[0]), signal: Int32(bitPattern: args[1]))
+                        case "ashell_v1.process_wait":
+                            return try processes.wait(memory: memory, child: Int32(bitPattern: args[0]), flags: args[1], output: args[2])
+                        case "ashell_v1.process_dup2":
+                            try wasi.duplicateProcessDescriptor(args[0], to: args[1])
+                            return 0
+                        case "ashell_v1.process_fd_flags":
+                            return try wasi.processDescriptorFlags(args[0], value: Int32(bitPattern: args[1]))
+                        case "ashell_v1.process_chdir_at":
+                            return try processes.changeDirectory(memory: memory, slot: args[0], data: args[1], length: args[2])
+                        case "ashell_v1.process_pipe":
+                            let offset = UInt(args[0])
+                            guard offset > 0, count >= 8, offset <= UInt(count - 8) else { return -21 }
+                            let pair = try wasi.createProcessPipe()
+                            memory.withUnsafeMutableBufferPointer(offset: offset, count: 8) { output in
+                                output.storeBytes(of: pair.read.littleEndian, as: Int32.self)
+                                output.storeBytes(of: pair.write.littleEndian, toByteOffset: 4, as: Int32.self)
+                            }
+                            return 0
+                        case "ashell_v1.process_spawn":
+                            let error = try processes.prepareNativeExec(memory: memory, arguments: args)
+                            if error == 0 { result.exitCode = 0 }
+                            return error == 0 ? Int32.min : error
+                        case "ashell_v1.process_exec_at":
+                            _ = try processes.prepareExec(memory: memory, arguments: args) { bytes, next in
+                                result.replacement = try JSCWASICommand(bytes: bytes, wasi: next, processes: processes)
+                            }
+                            return Int32.min
+                        default: return -58
                         }
-                        return 0
-                    } catch let error as WASIAbi.Errno { return -Int32(error.rawValue) }
-                    catch { return -29 }
+                    }
                 }
                 let returned = try function.implementation(memory, values)
                 if returned.count == 1, case .i32(let code) = returned[0] { return Int32(bitPattern: code) }
@@ -1408,17 +1529,6 @@ private final class JSCWASICommand {
             let rewound = false;
             const ashell = {
                 process_has_cwd: () => hasCwd ? 1 : 0,
-                process_pipe(output) {
-                    return nativeWasi('ashell_v1.process_pipe', new Uint8Array(instance.exports.memory.buffer), [String(output >>> 0)]);
-                },
-                // This executor cannot admit its own children yet.
-                process_wait(_child, flags, output) {
-                    if (flags === 2) return -12;
-                    if (flags & ~1) return -28;
-                    const offset = output >>> 0;
-                    if (!offset || offset + 4 > instance.exports.memory.buffer.byteLength) return -21;
-                    return -12;
-                },
                 process_fork(data, length) {
                     if (!rewindFrame || rewound) return -58;
                     const exp = instance.exports;
@@ -1429,8 +1539,17 @@ private final class JSCWASICommand {
                     return 0;
                 },
             };
-            const names = WebAssembly.Module.imports(image).filter(item => item.module === 'wasi_snapshot_preview1');
-            const imports = Object.fromEntries(names.map(({name}) => [name, (...args) => {
+            const names = WebAssembly.Module.imports(image);
+            for (const {module, name} of names) {
+                if (module !== 'ashell_v1' || name in ashell) continue;
+                ashell[name] = (...args) => {
+                    const view = new Uint8Array(instance.exports.memory.buffer);
+                    const code = nativeWasi('ashell_v1.' + name, view, args.map(value => String(value >>> 0)));
+                    if (code === -2147483648) throw new Error('Process image relinquished');
+                    return code;
+                };
+            }
+            const imports = Object.fromEntries(names.filter(item => item.module === 'wasi_snapshot_preview1').map(({name}) => [name, (...args) => {
                 const values = args.map(v => String(typeof v === 'bigint' ? BigInt.asUintN(64, v) : v >>> 0));
                 const view = new Uint8Array(instance.exports.memory.buffer);
                 const code = nativeWasi(name, view, values);
@@ -1505,6 +1624,12 @@ private final class JSCWASICommand {
         if let error = result.exception { throw JavaScriptError(description: error) }
     }
 
+    func takeReplacement() -> JSCWASICommand? {
+        let next = result.replacement
+        result.replacement = nil
+        return next
+    }
+
     func run() throws -> Int32 {
         context.evaluateScript("""
             if (rewindFrame) instance.exports.asyncify_start_rewind(rewindFrame[0]);
@@ -1516,6 +1641,7 @@ private final class JSCWASICommand {
             throw JavaScriptError(description: "Indexed fork rewind was not consumed")
         }
         if let code = result.exitCode { return Int32(bitPattern: code) }
+        if result.replacement != nil { return 0 }
         if let error = result.exception { throw JavaScriptError(description: error) }
         return 0
     }
@@ -1569,7 +1695,13 @@ public func ashell_wasm_jsc(argc: CInt, argv: UnsafeMutablePointer<UnsafeMutable
                                         fileSystemOptions: .hostForCommandThread())
         }
         defer { processes.finish() }
-        return try JSCWASICommand(bytes: bytes, wasi: processes.wasi, continuation: indexed?.0).run()
+        var command = try JSCWASICommand(bytes: bytes, wasi: processes.wasi, continuation: indexed?.0, processes: processes)
+        while true {
+            let status = try command.run()
+            guard let next = command.takeReplacement() else { return status }
+            processes.commitExec()
+            command = next
+        }
     } catch {
         if let stderr = thread_stderr { fputs("wasm-jsc: \(error)\n", stderr) }
         return 126
