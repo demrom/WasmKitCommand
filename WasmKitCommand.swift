@@ -8,6 +8,7 @@
 internal import WasmKitWASI
 @_spi(WASIPlatform) internal import WASI
 internal import WAT
+import CryptoKit
 import Foundation
 import JavaScriptCore
 internal import SystemPackage
@@ -259,7 +260,7 @@ private final class ProcessBridge {
     private weak var threadCleanup: ThreadCleanup?
     private let maxBytes = 256 * 1024
 
-    private init(wasi: WASIBridgeToHost, directory: String, environment: [String]) {
+    fileprivate init(wasi: WASIBridgeToHost, directory: String, environment: [String]) {
         self.wasi = wasi
         self.directory = directory
         self.environment = environment
@@ -892,7 +893,8 @@ private final class ForkRun {
     }
 
     private func instantiate(_ module: Module, store: Store, processes: ProcessBridge, tty: TTYBridge,
-                             replacementWASI: WASIBridgeToHost? = nil, heldImage: Bool = false) throws -> Instance {
+                             replacementWASI: WASIBridgeToHost? = nil, heldImage: Bool = false,
+                             continuation: IndexedWasmKitFork? = nil) throws -> Instance {
         var imports = Imports()
         if let prelude {
             // Only read-only WASI helpers and private fd_close are exposed in
@@ -934,6 +936,10 @@ private final class ForkRun {
             if self.prepared != nil { throw ExecReady() }
             return outcome
         })
+        if let continuation {
+            return try module.restoreIndexedForkStore(continuation.snapshot, imageSHA256: continuation.digest,
+                                                      store: store, imports: imports)
+        }
         if replacementWASI != nil || heldImage {
             return try module.prepareWASICommand(store: store, imports: imports)
         }
@@ -967,10 +973,41 @@ private final class ForkRun {
                                                            heldImage: heldImage), run: run)
     }
 
-    static func execute(_ module: Module, processes: ProcessBridge, tty: TTYBridge, heldImage: Bool = false) throws -> UInt32 {
-        var image = try initialImage(module, processes: processes, tty: tty, heldImage: heldImage)
+    static func validateIndexed(_ indexed: IndexedWasmKitFork) throws {
+        let wasi = try WASIBridgeToHost(args: [], environmentEntries: [], fileSystemOptions: .hostForCommandThread())
+        try wasi.runAndClose { wasi in
+            let processes = ProcessBridge(wasi: wasi, directory: "", environment: [])
+            let instance = try ForkRun().instantiate(indexed.module, store: Store(engine: Engine()), processes: processes,
+                                                     tty: TTYBridge(), continuation: indexed)
+            for (name, parameters, results): (String, [ValueType], [ValueType]) in [
+                ("_start", [], []), ("asyncify_get_state", [], [.i32]),
+                ("asyncify_start_unwind", [.i32], []), ("asyncify_stop_unwind", [], []),
+                ("asyncify_start_rewind", [.i32], []), ("asyncify_stop_rewind", [], []),
+            ] {
+                guard let type = instance.exports[function: name]?.type,
+                      type.parameters == parameters, type.results == results else { throw InvalidContinuation.rewind }
+            }
+            guard let stack = instance.exports[global: "__stack_pointer"] else { throw InvalidContinuation.rewind }
+            try stack.assign(.i32(indexed.stack))
+        }
+    }
+
+    static func execute(_ module: Module, processes: ProcessBridge, tty: TTYBridge, heldImage: Bool = false,
+                        continuation: IndexedWasmKitFork? = nil) throws -> UInt32 {
+        var image: PreparedImage
+        if let continuation {
+            let run = ForkRun()
+            let store = Store(engine: Engine())
+            image = PreparedImage(module: module, store: store,
+                instance: try run.instantiate(module, store: store, processes: processes, tty: tty, continuation: continuation), run: run)
+        } else {
+            image = try initialImage(module, processes: processes, tty: tty, heldImage: heldImage)
+        }
+        var pending = continuation
         while true {
-            do { return try image.run.enter(image, processes: processes, tty: tty) }
+            let restore = pending
+            pending = nil
+            do { return try image.run.enter(image, processes: processes, tty: tty, continuation: restore) }
             catch is ExecReady {
                 guard let next = image.run.prepared else { throw ExecReady() }
                 image.run.prepared = nil
@@ -982,11 +1019,19 @@ private final class ForkRun {
         }
     }
 
-    private func enter(_ image: PreparedImage, processes: ProcessBridge, tty: TTYBridge) throws -> UInt32 {
+    private func enter(_ image: PreparedImage, processes: ProcessBridge, tty: TTYBridge,
+                       continuation: IndexedWasmKitFork?) throws -> UInt32 {
         let parent = image.instance
         entered = true
         defer { entered = false }
-        var status = try processes.wasi.start(parent)
+        var status: UInt32
+        if let continuation {
+            let saved = Capture(data: continuation.data, length: continuation.length, stack: .i32(continuation.stack))
+            status = try rewind(parent, saved: saved, result: 0, wasi: processes.wasi)
+            guard result == nil else { throw InvalidContinuation.rewind }
+        } else {
+            status = try processes.wasi.start(parent)
+        }
         while let saved = capture {
             let exports = parent.exports
             guard let memory = exports[memory: "memory"],
@@ -1033,6 +1078,68 @@ private final class ForkRun {
     }
 }
 
+// The executor pins decoded state at prepare time. Neither file is read at
+// commit or rewind, so post-prepare file changes cannot substitute an image.
+private final class IndexedWasmKitFork {
+    let module: Module
+    let digest: [UInt8]
+    let snapshot: ForkStoreSnapshot
+    let data: UInt32
+    let length: UInt32
+    let stack: UInt32
+
+    init(image: CInt, continuation: CInt) throws {
+        let bytes = try HeldWASIImage.readBytes(image)
+        digest = Array(SHA256.hash(data: Data(bytes)))
+        module = try parseWasm(bytes: bytes)
+        // ASW1 identifies a WasmKit rewind frame followed by an ASFK store.
+        let envelope = try HeldWASIImage.readBytes(continuation, limit: 16 + ForkStoreSnapshot.maximumWireSize)
+        guard envelope.count >= 16, envelope.prefix(4).elementsEqual("ASW1".utf8) else { throw POSIXError(.ENOEXEC) }
+        func frame(_ offset: Int) -> UInt32 {
+            envelope.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
+        }
+        data = frame(4)
+        length = frame(8)
+        stack = frame(12)
+        snapshot = try ForkStoreSnapshot.decode(Array(envelope.dropFirst(16)), imageSHA256: digest)
+        try snapshot.validateAsyncifyRewind(data: data, length: length, stackPointer: stack)
+    }
+
+    static func take() throws -> (IndexedWasmKitFork, [String])? {
+        typealias Env = UnsafePointer<UnsafePointer<CChar>?>
+        typealias Take = @convention(c) (UnsafeMutablePointer<UnsafeMutableRawPointer?>, UnsafeMutablePointer<Env?>) -> CInt
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_take_indexed_fork") else { return nil }
+        var state: UnsafeMutableRawPointer?
+        var env: Env?
+        let error = unsafeBitCast(symbol, to: Take.self)(&state, &env)
+        if error == ESRCH || error == ENOENT { return nil }
+        guard error == 0, let state else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+        let continuation = Unmanaged<Self>.fromOpaque(state).takeRetainedValue()
+        guard let env else { throw POSIXError(.EINVAL) }
+        var entries: [String] = []
+        while let entry = env[entries.count] { entries.append(String(cString: entry)) }
+        return (continuation, entries)
+    }
+}
+
+@_cdecl("ashell_wasmkit_prepare_indexed_fork")
+public func ashell_wasmkit_prepare_indexed_fork(_ image: CInt, _ continuation: CInt,
+                                               _ output: UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt {
+    output.pointee = nil
+    do {
+        let fork = try IndexedWasmKitFork(image: image, continuation: continuation)
+        try ForkRun.validateIndexed(fork)
+        output.pointee = Unmanaged.passRetained(fork).toOpaque()
+        return 0
+    } catch let error as POSIXError { return error.code.rawValue }
+    catch { return ENOEXEC }
+}
+
+@_cdecl("ashell_wasmkit_release_indexed_fork")
+public func ashell_wasmkit_release_indexed_fork(_ state: UnsafeMutableRawPointer) {
+    Unmanaged<IndexedWasmKitFork>.fromOpaque(state).release()
+}
+
 private struct HeldWASIImage {
     let bytes: [UInt8]
     let environment: [String]
@@ -1059,11 +1166,11 @@ private struct HeldWASIImage {
         try parseWasm(bytes: readBytes(fd))
     }
 
-    fileprivate static func readBytes(_ fd: CInt) throws -> [UInt8] {
+    fileprivate static func readBytes(_ fd: CInt, limit: Int = 64 * 1024 * 1024) throws -> [UInt8] {
         var image = stat()
         guard fstat(fd, &image) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard (image.st_mode & S_IFMT) == S_IFREG, image.st_size > 0 else { throw POSIXError(.ENOEXEC) }
-        guard image.st_size <= 64 * 1024 * 1024 else { throw POSIXError(.EFBIG) }
+        guard image.st_size <= limit else { throw POSIXError(.EFBIG) }
         var bytes = [UInt8](repeating: 0, count: Int(image.st_size))
         try bytes.withUnsafeMutableBytes { buffer in
             var offset = 0
@@ -1229,11 +1336,17 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
         return 0
     }
     do {
-        let held = try HeldWASIImage.take()
+        let indexed = try IndexedWasmKitFork.take()
+        let held = indexed == nil ? try HeldWASIImage.take() : nil
         let module: Module
         var arguments: [String]
         let environment: [String]
-        if let held {
+        if let (continuation, entries) = indexed {
+            guard !args.isEmpty else { throw POSIXError(.EINVAL) }
+            module = continuation.module
+            arguments = args
+            environment = entries
+        } else if let held {
             guard !args.isEmpty else { throw POSIXError(.EINVAL) }
             module = try parseWasm(bytes: held.bytes)
             arguments = args
@@ -1262,7 +1375,7 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
             let needsSpawnDirectory = module.imports.contains { $0.module == "ashell_v1" && $0.name == "process_spawn_at" }
             let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment,
                                                    needsSpawnDirectory: needsSpawnDirectory) { defaults in
-                guard held == nil || defaults == .exact else { throw POSIXError(.EINVAL) }
+                guard (held == nil && indexed == nil) || defaults == .exact else { throw POSIXError(.EINVAL) }
                 var fileSystem = WASIBridgeToHost.FileSystemOptions.hostForCommandThread()
                 if defaults != .exact {
                     fileSystem = fileSystem.withStdio(stdin: fileno(thread_stdin), stdout: fileno(thread_stdout), stderr: fileno(thread_stderr))
@@ -1273,7 +1386,8 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
                 return try WASIBridgeToHost(args: arguments, environmentEntries: environment, fileSystemOptions: fileSystem)
             }
             defer { processes.finish() }
-            let exitCode = try ForkRun.execute(module, processes: processes, tty: tty, heldImage: held != nil)
+            let exitCode = try ForkRun.execute(module, processes: processes, tty: tty, heldImage: held != nil,
+                                               continuation: indexed?.0)
             try processes.wasi.close()
             if (exitCode != 0) {
                 // fputs("wasmkit: \(String(cString: strerror(Int32(exitCode))), default: "unknown error \(exitCode)")\n", thread_stdout)
