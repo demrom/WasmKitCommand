@@ -1338,6 +1338,10 @@ private final class JSCWASICommand {
             case ("ashell_v1", "process_has_cwd"): expected = FunctionType(parameters: [], results: [.i32])
             case ("ashell_v1", "process_fork") where continuation != nil:
                 expected = FunctionType(parameters: [.i32, .i32], results: [.i32])
+            case ("ashell_v1", "process_pipe") where continuation != nil:
+                expected = FunctionType(parameters: [.i32], results: [.i32])
+            case ("ashell_v1", "process_wait") where continuation != nil:
+                expected = FunctionType(parameters: [.i32, .i32, .i32], results: [.i32])
             default: expected = nil
             }
             guard actual == expected else { throw POSIXError(.ENOEXEC) }
@@ -1348,8 +1352,13 @@ private final class JSCWASICommand {
         self.result = result
         context.exceptionHandler = { _, error in result.exception = error?.toString() }
         let call: @convention(block) (String, JSValue, [String]) -> Int32 = { name, view, arguments in
-            guard let function = api[name], function.type.parameters.count == arguments.count else { return -1 }
-            let values: [Value] = zip(function.type.parameters, arguments).compactMap { type, argument in
+            let function = api[name]
+            let parameters: [ValueType]
+            if name == "ashell_v1.process_pipe" { parameters = [.i32] }
+            else if let function { parameters = function.type.parameters }
+            else { return -1 }
+            guard parameters.count == arguments.count else { return -1 }
+            let values: [Value] = zip(parameters, arguments).compactMap { type, argument in
                 switch type {
                 case .i32: return UInt32(argument).map(Value.i32)
                 case .i64: return UInt64(argument).map(Value.i64)
@@ -1367,6 +1376,19 @@ private final class JSCWASICommand {
             // call any JavaScriptCore API while that temporary pointer is live.
             do {
                 let memory = JSCGuestMemory(bytes: UnsafeMutableRawBufferPointer(start: base, count: count))
+                guard let function else {
+                    let offset = UInt(values[0].i32)
+                    guard offset > 0, count >= 8, offset <= UInt(count - 8) else { return -21 }
+                    do {
+                        let pair = try wasi.createProcessPipe()
+                        memory.withUnsafeMutableBufferPointer(offset: offset, count: 8) { output in
+                            output.storeBytes(of: pair.read.littleEndian, as: Int32.self)
+                            output.storeBytes(of: pair.write.littleEndian, toByteOffset: 4, as: Int32.self)
+                        }
+                        return 0
+                    } catch let error as WASIAbi.Errno { return -Int32(error.rawValue) }
+                    catch { return -29 }
+                }
                 let returned = try function.implementation(memory, values)
                 if returned.count == 1, case .i32(let code) = returned[0] { return Int32(bitPattern: code) }
                 return returned.isEmpty ? 0 : -1
@@ -1386,6 +1408,17 @@ private final class JSCWASICommand {
             let rewound = false;
             const ashell = {
                 process_has_cwd: () => hasCwd ? 1 : 0,
+                process_pipe(output) {
+                    return nativeWasi('ashell_v1.process_pipe', new Uint8Array(instance.exports.memory.buffer), [String(output >>> 0)]);
+                },
+                // This executor cannot admit its own children yet.
+                process_wait(_child, flags, output) {
+                    if (flags === 2) return -12;
+                    if (flags & ~1) return -28;
+                    const offset = output >>> 0;
+                    if (!offset || offset + 4 > instance.exports.memory.buffer.byteLength) return -21;
+                    return -12;
+                },
                 process_fork(data, length) {
                     if (!rewindFrame || rewound) return -58;
                     const exp = instance.exports;
