@@ -183,7 +183,7 @@ private final class ProcessBridge {
         self.environment = environment
     }
 
-    static func make(directory: String, environment: [String: String],
+    static func make(directory: String, environment: [String],
                      wasi: (WorkerDescriptorDefaults) throws -> WASIBridgeToHost) throws -> ProcessBridge {
         try withoutCancellation {
             let cleanup = try ThreadCleanup.current()
@@ -196,8 +196,7 @@ private final class ProcessBridge {
                     try? guest.close()
                     throw error
                 }
-                let envp = environment.map { "\($0.key)=\($0.value)" }
-                let bridge = ProcessBridge(wasi: guest, directory: directory, environment: envp)
+                let bridge = ProcessBridge(wasi: guest, directory: directory, environment: environment)
                 cleanup.active.append(bridge)
                 bridge.threadCleanup = cleanup
                 return bridge
@@ -723,7 +722,7 @@ private final class ForkRun {
     }
 
     private func instantiate(_ module: Module, store: Store, processes: ProcessBridge, tty: TTYBridge,
-                             replacementWASI: WASIBridgeToHost? = nil) throws -> Instance {
+                             replacementWASI: WASIBridgeToHost? = nil, heldImage: Bool = false) throws -> Instance {
         var imports = Imports()
         if let prelude {
             // Only read-only WASI helpers and private fd_close are exposed in
@@ -765,7 +764,7 @@ private final class ForkRun {
             if self.prepared != nil { throw ExecReady() }
             return outcome
         })
-        if replacementWASI != nil {
+        if replacementWASI != nil || heldImage {
             return try module.prepareWASICommand(store: store, imports: imports)
         }
         return try module.instantiate(store: store, imports: imports)
@@ -781,15 +780,17 @@ private final class ForkRun {
         return try wasi.start(instance)
     }
 
-    private static func initialImage(_ module: Module, processes: ProcessBridge, tty: TTYBridge) throws -> PreparedImage {
+    private static func initialImage(_ module: Module, processes: ProcessBridge, tty: TTYBridge,
+                                     heldImage: Bool) throws -> PreparedImage {
         let run = ForkRun()
         let store = Store(engine: Engine())
         return PreparedImage(module: module, store: store,
-                             instance: try run.instantiate(module, store: store, processes: processes, tty: tty), run: run)
+                             instance: try run.instantiate(module, store: store, processes: processes, tty: tty,
+                                                           heldImage: heldImage), run: run)
     }
 
-    static func execute(_ module: Module, processes: ProcessBridge, tty: TTYBridge) throws -> UInt32 {
-        var image = try initialImage(module, processes: processes, tty: tty)
+    static func execute(_ module: Module, processes: ProcessBridge, tty: TTYBridge, heldImage: Bool = false) throws -> UInt32 {
+        var image = try initialImage(module, processes: processes, tty: tty, heldImage: heldImage)
         while true {
             do { return try image.run.enter(image, processes: processes, tty: tty) }
             catch is ExecReady {
@@ -854,42 +855,87 @@ private final class ForkRun {
     }
 }
 
+private struct HeldWASIImage {
+    let module: Module
+    let environment: [String]
+
+    static func take() throws -> Self? {
+        typealias Env = UnsafePointer<UnsafePointer<CChar>?>
+        typealias Take = @convention(c) (UnsafeMutablePointer<CInt>, UnsafeMutablePointer<Env?>) -> CInt
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_take_process_executable") else { return nil }
+        var fd: CInt = -1
+        var env: Env?
+        let error = unsafeBitCast(symbol, to: Take.self)(&fd, &env)
+        if error == ESRCH || error == ENOENT { return nil }
+        guard error == 0 else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+        defer { _ = close(fd) }
+        guard let env else { throw POSIXError(.EINVAL) }
+        var entries: [String] = []
+        while let entry = env[entries.count] {
+            entries.append(String(cString: entry))
+        }
+        return try Self(module: readModule(fd), environment: entries)
+    }
+
+    private static func readModule(_ fd: CInt) throws -> Module {
+        var image = stat()
+        guard fstat(fd, &image) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard (image.st_mode & S_IFMT) == S_IFREG, image.st_size > 0 else { throw POSIXError(.ENOEXEC) }
+        guard image.st_size <= 64 * 1024 * 1024 else { throw POSIXError(.EFBIG) }
+        var bytes = [UInt8](repeating: 0, count: Int(image.st_size))
+        try bytes.withUnsafeMutableBytes { buffer in
+            var offset = 0
+            while offset < buffer.count {
+                let count = pread(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset, off_t(offset))
+                if count < 0 && errno == EINTR { continue }
+                guard count >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                guard count > 0 else { throw POSIXError(.ENOEXEC) }
+                offset += count
+            }
+        }
+        return try parseWasm(bytes: bytes)
+    }
+}
+
 @_cdecl("wasmkit")
 public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?) -> Int32 {
     guard let args = convertCArguments(argc: argc, argv: argv) else {
         fputs("Usage: wasmkit file.wasm\nExecutes webAssembly file.\n", thread_stdout)
         return 0
     }
-    guard args.count > 1  else {
-        fputs("Usage: wasmkit file.wasm\nExecutes webAssembly file.\n", thread_stdout)
-        return -1
-    }
-    
     do {
-        // Parse a WASI-compliant WebAssembly module from a file.
-        let module = try parseWasm(filePath: String(args[1]))
-        
-        do {
-            // Create a WASI instance forwarding to the host environment.
-            var arguments = args
-            arguments.removeFirst()
-            if (arguments[0].hasSuffix(".wasm3")) {
+        let held = try HeldWASIImage.take()
+        let module: Module
+        var arguments: [String]
+        let environment: [String]
+        if let held {
+            guard !args.isEmpty else { throw POSIXError(.EINVAL) }
+            module = held.module
+            arguments = args
+            environment = held.environment
+        } else {
+            guard args.count > 1 else {
+                fputs("Usage: wasmkit file.wasm\nExecutes webAssembly file.\n", thread_stdout)
+                return -1
+            }
+            module = try parseWasm(filePath: args[1])
+            arguments = Array(args.dropFirst())
+            if arguments[0].hasSuffix(".wasm3") {
                 arguments[0].removeLast(".wasm3".count)
             }
-            var environment : [String : String] = [:]
-            if let localEnvironment = environmentAsArray() {
-                for variable in localEnvironment {
-                    if let envVar = variable as? String {
-                        guard let delimiter = envVar.firstIndex(of: "="), delimiter > envVar.startIndex else { continue }
-                        let name = String(envVar[..<delimiter])
-                        environment[name] = String(envVar[envVar.index(after: delimiter)...])
-                    }
-                }
+            var legacyEnvironment: [String: String] = [:]
+            for case let entry as String in environmentAsArray() ?? [] {
+                guard let delimiter = entry.firstIndex(of: "="), delimiter > entry.startIndex else { continue }
+                legacyEnvironment[String(entry[..<delimiter])] = String(entry[entry.index(after: delimiter)...])
             }
+            environment = legacyEnvironment.map { "\($0.key)=\($0.value)" }
+        }
+        do {
             let currentDirectory = FileManager().currentDirectoryPath
             let tty = TTYBridge()
             defer { tty.restore() }
             let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment) { defaults in
+                guard held == nil || defaults == .exact else { throw POSIXError(.EINVAL) }
                 var fileSystem = WASIBridgeToHost.FileSystemOptions.hostForCommandThread()
                 if defaults != .exact {
                     fileSystem = fileSystem.withStdio(stdin: fileno(thread_stdin), stdout: fileno(thread_stdout), stderr: fileno(thread_stderr))
@@ -897,10 +943,10 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
                 if defaults == .legacy {
                     fileSystem = fileSystem.withPreopens([.init(guestPath: "/", hostPath: "/")])
                 }
-                return try WASIBridgeToHost(args: arguments, environment: environment, fileSystem: fileSystem)
+                return try WASIBridgeToHost(args: arguments, environmentEntries: environment, fileSystemOptions: fileSystem)
             }
             defer { processes.finish() }
-            let exitCode = try ForkRun.execute(module, processes: processes, tty: tty)
+            let exitCode = try ForkRun.execute(module, processes: processes, tty: tty, heldImage: held != nil)
             try processes.wasi.close()
             if (exitCode != 0) {
                 // fputs("wasmkit: \(String(cString: strerror(Int32(exitCode))), default: "unknown error \(exitCode)")\n", thread_stdout)
@@ -914,7 +960,7 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
         }
     }
     catch {
-        fputs("wasmkit: unable to load and parse file \(args[1]): \(error)\n", thread_stderr)
+        fputs("wasmkit: unable to load the image: \(error)\n", thread_stderr)
         return -1
     }
 }
