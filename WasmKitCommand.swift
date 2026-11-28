@@ -178,44 +178,92 @@ private final class ProcessBridge {
     }
 
     static func make(directory: String, environment: [String: String],
-                     wasi: () throws -> WASIBridgeToHost) throws -> ProcessBridge {
+                     wasi: (Bool) throws -> WASIBridgeToHost) throws -> ProcessBridge {
         try withoutCancellation {
             let cleanup = try ThreadCleanup.current()
-            let guest = try wasi()
-            do { try installWorkerDescriptors(in: guest) }
-            catch {
-                try? guest.close()
-                throw error
+            return try withWorkerDescriptors { snapshot, inheritedDirectories in
+                let guest = try wasi(inheritedDirectories)
+                do { try guest.installInheritedProcessDescriptors(snapshot) }
+                catch {
+                    try? guest.close()
+                    throw error
+                }
+                let bridge = ProcessBridge(wasi: guest, directory: directory, environment: environment)
+                cleanup.active.append(bridge)
+                bridge.threadCleanup = cleanup
+                return bridge
             }
-            let bridge = ProcessBridge(wasi: guest, directory: directory, environment: environment)
-            cleanup.active.append(bridge)
-            bridge.threadCleanup = cleanup
-            return bridge
         }
     }
 
-    private static func installWorkerDescriptors(in wasi: WASIBridgeToHost) throws {
+    private static func withWorkerDescriptors<Result>(
+        _ body: ([WASIBridgeToHost.InheritedDescriptor], Bool) throws -> Result
+    ) throws -> Result {
         typealias Take = @convention(c) (UnsafeMutableRawPointer?, Int, UnsafeMutablePointer<Int>) -> CInt
-        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_take_process_descriptors") else { return }
-        let take = unsafeBitCast(symbol, to: Take.self)
+        typealias TakeCapabilities = @convention(c) (UnsafeMutableRawPointer?, Int, UnsafeMutablePointer<Int>,
+            UnsafeMutablePointer<UnsafeMutableRawPointer?>, UnsafeMutablePointer<Int>) -> CInt
+        let image = UnsafeMutableRawPointer(bitPattern: -2)  // RTLD_DEFAULT
         let capacity = 256
         // herdr_process_descriptor contains three Darwin C ints, in order: fd, slot, flags.
         var entries = [CInt](repeating: -1, count: capacity * 3)
         var count = 0
-        let result = entries.withUnsafeMutableBytes { take($0.baseAddress, capacity, &count) }
-        if result == ESRCH { return }  // Existing top-level invocations have no typed lane.
+        var metadata: UnsafeMutableRawPointer?
+        var size = 0
+        let result = entries.withUnsafeMutableBytes { buffer -> CInt in
+            if let symbol = dlsym(image, "herdr_worker_take_process_capabilities") {
+                let take = unsafeBitCast(symbol, to: TakeCapabilities.self)
+                return take(buffer.baseAddress, capacity, &count, &metadata, &size)
+            }
+            guard let symbol = dlsym(image, "herdr_worker_take_process_descriptors") else { return ESRCH }
+            let take = unsafeBitCast(symbol, to: Take.self)
+            return take(buffer.baseAddress, capacity, &count)
+        }
+        if result == ESRCH { return try body([], false) } // Existing top-level invocations have no typed lane.
         guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EIO) }
         precondition(count <= capacity && count >= 0)
-        defer { for index in 0..<count { _ = close(entries[index * 3]) } }
+        defer {
+            free(metadata)
+            for index in 0..<count { _ = close(entries[index * 3]) }
+        }
+        guard (metadata == nil) == (size == 0), (0...256 * 1024).contains(size) else { throw POSIXError(.EINVAL) }
+        var directories = try directoryMetadata(UnsafeRawBufferPointer(start: metadata, count: size))
         let snapshot = try (0..<count).map { index -> WASIBridgeToHost.InheritedDescriptor in
             let base = index * 3
             let flags = entries[base + 2]
             guard let slot = UInt32(exactly: entries[base + 1]), flags & ~FD_CLOEXEC == 0 else {
                 throw POSIXError(.EINVAL)
             }
-            return .init(descriptor: entries[base], slot: slot, closeOnExec: flags & FD_CLOEXEC != 0)
+            let kind = directories.removeValue(forKey: slot) ?? .file
+            return .init(descriptor: entries[base], slot: slot, closeOnExec: flags & FD_CLOEXEC != 0, kind: kind)
         }
-        try wasi.installInheritedProcessDescriptors(snapshot)
+        guard directories.isEmpty else { throw POSIXError(.EINVAL) }
+        return try body(snapshot, size > 0)
+    }
+
+    private static func directoryMetadata(_ bytes: UnsafeRawBufferPointer) throws -> [UInt32: WASIBridgeToHost.InheritedDescriptor.Kind] {
+        var result: [UInt32: WASIBridgeToHost.InheritedDescriptor.Kind] = [:]
+        var previous: Int32 = 2 // stdio cannot name a preopen
+        var offset = 0
+        while offset < bytes.count {
+            // Wire: two C int32s, then optional NUL-terminated UTF-8. Records
+            // after a label can be unaligned. Never reopen the guest name.
+            guard bytes.count - offset >= 8 else { throw POSIXError(.EINVAL) }
+            let slot = Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: Int32.self))
+            let size = Int(Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 4, as: Int32.self)))
+            guard slot > previous else { throw POSIXError(.EINVAL) }
+            previous = slot
+            offset += 8
+            if size == -1 {
+                result[UInt32(slot)] = .directory(preopen: nil)
+                continue
+            }
+            guard size > 0, size <= bytes.count - offset, bytes[offset + size - 1] == 0 else { throw POSIXError(.EINVAL) }
+            let utf8 = bytes[offset..<(offset + size - 1)]
+            guard !utf8.contains(0), let label = String(bytes: utf8, encoding: .utf8) else { throw POSIXError(.EILSEQ) }
+            result[UInt32(slot)] = .directory(preopen: label)
+            offset += size
+        }
+        return result
     }
 
     func link(to imports: inout Imports, store: Store, prelude: ForkPrelude? = nil) {
@@ -694,14 +742,13 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
             let currentDirectory = FileManager().currentDirectoryPath
             let tty = TTYBridge()
             defer { tty.restore() }
-            let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment) {
-                try WASIBridgeToHost(args: arguments,
-                                     environment: environment,
-                                     fileSystem: .hostForCommandThread()
-                                         .withStdio(stdin: fileno(thread_stdin), stdout: fileno(thread_stdout),
-                                                    stderr: fileno(thread_stderr))
-                                         // Stdio is mapped above. The extension sandbox denies opening /dev.
-                                         .withPreopens([.init(guestPath: "/", hostPath: "/")]))
+            let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment) { inheritedDirectories in
+                let fileSystem = WASIBridgeToHost.FileSystemOptions.hostForCommandThread()
+                    .withStdio(stdin: fileno(thread_stdin), stdout: fileno(thread_stdout), stderr: fileno(thread_stderr))
+                // A directory-aware snapshot supplies its preopens at their exact slots.
+                // Do not reopen the default / in its place. Legacy launches keep /.
+                return try WASIBridgeToHost(args: arguments, environment: environment,
+                    fileSystem: inheritedDirectories ? fileSystem : fileSystem.withPreopens([.init(guestPath: "/", hostPath: "/")]))
             }
             // Keep TLS registration until runAndClose has released the descriptor table.
             defer { processes.finish() }
