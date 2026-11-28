@@ -340,6 +340,16 @@ private final class ProcessBridge {
         })
     }
 
+    func changeDirectory(caller: borrowing Caller, slot: UInt32, data: UInt32, length: UInt32) -> [Value] {
+        self.call(caller: caller) { memory in
+            let path = try self.string(memory, offset: data, length: Int(length))
+            return try Self.withoutCancellation {
+                try self.wasi.changeProcessDirectory(directory: slot, path: path)
+                return 0
+            }
+        }
+    }
+
     func prepareExec(caller: borrowing Caller, arguments: [UInt32],
                      admit: (Module, WASIBridgeToHost) throws -> Void) -> [Value] {
         self.call(caller: caller) { memory in
@@ -703,6 +713,11 @@ private final class ForkRun {
         imports.define(module: "ashell_v1", name: "process_fork",
                        Function(store: store, parameters: [.i32, .i32], results: [.i32]) { caller, args in
             [.i32(UInt32(bitPattern: try self.fork(caller, data: args[0].i32, length: args[1].i32)))]
+        })
+        imports.define(module: "ashell_v1", name: "process_chdir_at",
+                       Function(store: store, parameters: [.i32, .i32, .i32], results: [.i32]) { caller, args in
+            guard self.entered, self.prelude == nil else { return [.i32(UInt32(bitPattern: -58))] }
+            return processes.changeDirectory(caller: caller, slot: args[0].i32, data: args[1].i32, length: args[2].i32)
         })
         let engine = store.engine
         imports.define(module: "ashell_v1", name: "process_exec_at",
