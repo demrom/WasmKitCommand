@@ -4,7 +4,7 @@
 //
 //  Created by Nicolas Holzschuch on 02/07/2026.
 //
-internal import WasmKit
+@_spi(WASIPlatform) internal import WasmKit
 internal import WasmKitWASI
 @_spi(WASIPlatform) internal import WASI
 internal import WAT
@@ -127,6 +127,7 @@ private final class ForkPrelude {
 }
 
 private struct ForkAdmission: Error {}
+private struct ExecReady: Error {}
 
 private final class ProcessBridge {
     private enum ABIError: Int32, Error {
@@ -141,7 +142,7 @@ private final class ProcessBridge {
                 let cleanup = Unmanaged<ThreadCleanup>.fromOpaque(pointer).takeRetainedValue()
                 for bridge in cleanup.active {
                     bridge.retireRemainingChildren()
-                    try? bridge.wasi.close()
+                    bridge.closeImages()
                 }
             }
             return error == 0 ? key : nil
@@ -164,9 +165,10 @@ private final class ProcessBridge {
         }
     }
 
-    let wasi: WASIBridgeToHost
+    private(set) var wasi: WASIBridgeToHost
+    private var preparedImage: (wasi: WASIBridgeToHost, environment: [String: String])?
     private let directory: String
-    private let environment: [String: String]
+    private var environment: [String: String]
     private var children: Set<pid_t> = []
     private weak var threadCleanup: ThreadCleanup?
     private let maxBytes = 256 * 1024
@@ -335,6 +337,50 @@ private final class ProcessBridge {
                 }
             }
         })
+    }
+
+    func prepareExec(caller: borrowing Caller, arguments: [UInt32],
+                     admit: (Module, WASIBridgeToHost) throws -> Void) -> [Value] {
+        self.call(caller: caller) { memory in
+            guard self.preparedImage == nil, arguments[4] != 0 else { throw ABIError.invalid }
+            let path = try self.string(memory, offset: arguments[1], length: Int(arguments[2]))
+            let argv = try self.vector(memory, offset: arguments[3], count: Int(arguments[4]))
+            let envp = try self.vector(memory, offset: arguments[5], count: Int(arguments[6]))
+            var env: [String: String] = [:]
+            for entry in envp {
+                guard let equal = entry.firstIndex(of: "="), equal != entry.startIndex else { throw ABIError.invalid }
+                let key = String(entry[..<equal])
+                // The current WASI bridge takes a dictionary. Do not silently
+                // discard duplicate keys in an explicitly supplied envp.
+                guard env[key] == nil else { throw ABIError.unsupported }
+                env[key] = String(entry[entry.index(after: equal)...])
+            }
+            try Self.withoutCancellation {
+                let module = try self.wasi.withProcessExecutable(directory: arguments[0], path: path) { fd in
+                    do { return try parseWasm(fileHandle: fd) }
+                    catch { throw WASIAbi.Errno.ENOEXEC }
+                }
+                let next = try self.wasi.makeProcessExecBridge(args: argv, environment: env)
+                do { try admit(module, next) }
+                catch {
+                    try? next.close()
+                    throw WASIAbi.Errno.ENOEXEC
+                }
+                self.preparedImage = (next, env)
+            }
+            return 0 // Converted to a Swift unwind by the import; not returned to the guest.
+        }
+    }
+
+    func commitExec() {
+        Self.withoutCancellation {
+            guard let preparedImage else { preconditionFailure("exec commit requires a prepared image") }
+            let old = wasi
+            wasi = preparedImage.wasi
+            environment = preparedImage.environment
+            self.preparedImage = nil
+            try? old.close()
+        }
     }
 
     private func call(caller: borrowing Caller, _ body: (Memory) throws -> Int32) -> [Value] {
@@ -529,9 +575,16 @@ private final class ProcessBridge {
     func finish() {
         Self.withoutCancellation {
             retireRemainingChildren()
+            closeImages()
             threadCleanup?.active.removeAll { $0 === self }
             threadCleanup = nil
         }
+    }
+
+    private func closeImages() {
+        try? preparedImage?.wasi.close()
+        preparedImage = nil
+        try? wasi.close()
     }
 
     private func retireRemainingChildren() {
@@ -593,8 +646,17 @@ private final class ForkRun {
         let stack: Value
     }
 
+    private struct PreparedImage {
+        let module: Module
+        let store: Store
+        let instance: Instance
+        let run: ForkRun
+    }
+
     private var capture: Capture?
     private var result: Int32?
+    private var prepared: PreparedImage?
+    private var entered = false
     private let prelude: ForkPrelude?
 
     init(prelude: ForkPrelude? = nil) { self.prelude = prelude }
@@ -630,7 +692,8 @@ private final class ForkRun {
         return 0 // Not observed by instrumented code while unwinding.
     }
 
-    private func instantiate(_ module: Module, store: Store, processes: ProcessBridge, tty: TTYBridge) throws -> Instance {
+    private func instantiate(_ module: Module, store: Store, processes: ProcessBridge, tty: TTYBridge,
+                             replacementWASI: WASIBridgeToHost? = nil) throws -> Instance {
         var imports = Imports()
         if let prelude {
             // Only read-only WASI helpers and private fd_close are exposed in
@@ -641,7 +704,7 @@ private final class ForkRun {
                 [.i32(prelude.close(values[0].i32))]
             })
         } else {
-            processes.wasi.link(to: &imports, store: store)
+            (replacementWASI ?? processes.wasi).link(to: &imports, store: store)
         }
         tty.link(to: &imports, store: store, available: prelude == nil)
         processes.link(to: &imports, store: store, prelude: prelude)
@@ -649,6 +712,22 @@ private final class ForkRun {
                        Function(store: store, parameters: [.i32, .i32], results: [.i32]) { caller, args in
             [.i32(UInt32(bitPattern: try self.fork(caller, data: args[0].i32, length: args[1].i32)))]
         })
+        let engine = store.engine
+        imports.define(module: "ashell_v1", name: "process_exec_at",
+                       Function(store: store, parameters: Array(repeating: .i32, count: 7), results: [.i32]) { caller, args in
+            guard self.entered, self.prelude == nil else { return [.i32(UInt32(bitPattern: -58))] }
+            let outcome = processes.prepareExec(caller: caller, arguments: args.map(\.i32)) { module, wasi in
+                let next = ForkRun()
+                let nextStore = Store(engine: engine)
+                let instance = try next.instantiate(module, store: nextStore, processes: processes, tty: tty, replacementWASI: wasi)
+                self.prepared = PreparedImage(module: module, store: nextStore, instance: instance, run: next)
+            }
+            if self.prepared != nil { throw ExecReady() }
+            return outcome
+        })
+        if replacementWASI != nil {
+            return try module.prepareWASICommand(store: store, imports: imports)
+        }
         return try module.instantiate(store: store, imports: imports)
     }
 
@@ -662,8 +741,32 @@ private final class ForkRun {
         return try wasi.start(instance)
     }
 
-    func execute(_ module: Module, store: Store, processes: ProcessBridge, tty: TTYBridge) throws -> UInt32 {
-        let parent = try instantiate(module, store: store, processes: processes, tty: tty)
+    private static func initialImage(_ module: Module, processes: ProcessBridge, tty: TTYBridge) throws -> PreparedImage {
+        let run = ForkRun()
+        let store = Store(engine: Engine())
+        return PreparedImage(module: module, store: store,
+                             instance: try run.instantiate(module, store: store, processes: processes, tty: tty), run: run)
+    }
+
+    static func execute(_ module: Module, processes: ProcessBridge, tty: TTYBridge) throws -> UInt32 {
+        var image = try initialImage(module, processes: processes, tty: tty)
+        while true {
+            do { return try image.run.enter(image, processes: processes, tty: tty) }
+            catch is ExecReady {
+                guard let next = image.run.prepared else { throw ExecReady() }
+                image.run.prepared = nil
+                // One executor and ProcessBridge continue owning this worker's
+                // logical process and children. Only the guest image is swapped.
+                processes.commitExec()
+                image = next
+            }
+        }
+    }
+
+    private func enter(_ image: PreparedImage, processes: ProcessBridge, tty: TTYBridge) throws -> UInt32 {
+        let parent = image.instance
+        entered = true
+        defer { entered = false }
         var status = try processes.wasi.start(parent)
         while let saved = capture {
             let exports = parent.exports
@@ -679,7 +782,7 @@ private final class ForkRun {
             guard valid else { throw InvalidContinuation.bounds }
             // Validate the allocation bound again after executing the guest's unwind exports.
             let result = memory.byteCount <= Self.maxMemory
-                ? executeChild(module, store: store, processes: processes, tty: tty, saved: saved, memory: memory)
+                ? executeChild(image.module, store: image.store, processes: processes, tty: tty, saved: saved, memory: memory)
                 : -48
             status = try rewind(parent, saved: saved, result: result, wasi: processes.wasi)
         }
@@ -754,11 +857,9 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
                 return try WASIBridgeToHost(args: arguments, environment: environment,
                     fileSystem: hasExactPreopens ? fileSystem : fileSystem.withPreopens([.init(guestPath: "/", hostPath: "/")]))
             }
-            // Keep TLS registration until runAndClose has released the descriptor table.
             defer { processes.finish() }
-            let exitCode = try processes.wasi.runAndClose { _ in
-                try ForkRun().execute(module, store: Store(engine: Engine()), processes: processes, tty: tty)
-            }
+            let exitCode = try ForkRun.execute(module, processes: processes, tty: tty)
+            try processes.wasi.close()
             if (exitCode != 0) {
                 // fputs("wasmkit: \(String(cString: strerror(Int32(exitCode))), default: "unknown error \(exitCode)")\n", thread_stdout)
             }
