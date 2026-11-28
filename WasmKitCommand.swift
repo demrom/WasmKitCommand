@@ -181,8 +181,8 @@ private final class ProcessBridge {
                      wasi: (Bool) throws -> WASIBridgeToHost) throws -> ProcessBridge {
         try withoutCancellation {
             let cleanup = try ThreadCleanup.current()
-            return try withWorkerDescriptors { snapshot, inheritedDirectories in
-                let guest = try wasi(inheritedDirectories)
+            return try withWorkerDescriptors { snapshot, hasExactPreopens in
+                let guest = try wasi(hasExactPreopens)
                 do { try guest.installInheritedProcessDescriptors(snapshot) }
                 catch {
                     try? guest.close()
@@ -250,6 +250,10 @@ private final class ProcessBridge {
             guard bytes.count - offset >= 8 else { throw POSIXError(.EINVAL) }
             let slot = Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: Int32.self))
             let size = Int(Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 4, as: Int32.self)))
+            if offset == 0, slot == -1, size == -1 {
+                offset += 8  // Explicit exact table, potentially no preopens.
+                continue
+            }
             guard slot > previous else { throw POSIXError(.EINVAL) }
             previous = slot
             offset += 8
@@ -742,13 +746,13 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
             let currentDirectory = FileManager().currentDirectoryPath
             let tty = TTYBridge()
             defer { tty.restore() }
-            let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment) { inheritedDirectories in
+            let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment) { hasExactPreopens in
                 let fileSystem = WASIBridgeToHost.FileSystemOptions.hostForCommandThread()
                     .withStdio(stdin: fileno(thread_stdin), stdout: fileno(thread_stdout), stderr: fileno(thread_stderr))
                 // A directory-aware snapshot supplies its preopens at their exact slots.
                 // Do not reopen the default / in its place. Legacy launches keep /.
                 return try WASIBridgeToHost(args: arguments, environment: environment,
-                    fileSystem: inheritedDirectories ? fileSystem : fileSystem.withPreopens([.init(guestPath: "/", hostPath: "/")]))
+                    fileSystem: hasExactPreopens ? fileSystem : fileSystem.withPreopens([.init(guestPath: "/", hostPath: "/")]))
             }
             // Keep TLS registration until runAndClose has released the descriptor table.
             defer { processes.finish() }
