@@ -185,8 +185,10 @@ private final class ProcessBridge {
             let cleanup = try ThreadCleanup.current()
             return try withWorkerDescriptors { snapshot, hasExactPreopens in
                 let guest = try wasi(hasExactPreopens)
-                do { try guest.installInheritedProcessDescriptors(snapshot) }
-                catch {
+                do {
+                    try guest.installInheritedProcessDescriptors(snapshot)
+                    try installWorkerWorkingDirectory(in: guest)
+                } catch {
                     try? guest.close()
                     throw error
                 }
@@ -197,6 +199,19 @@ private final class ProcessBridge {
                 return bridge
             }
         }
+    }
+
+    private static func installWorkerWorkingDirectory(in guest: WASIBridgeToHost) throws {
+        typealias DuplicateDirectory = @convention(c) (UnsafeMutablePointer<CInt>) -> CInt
+        let image = UnsafeMutableRawPointer(bitPattern: -2)  // RTLD_DEFAULT
+        guard let symbol = dlsym(image, "herdr_worker_duplicate_process_cwd") else { return }
+        let duplicate = unsafeBitCast(symbol, to: DuplicateDirectory.self)
+        var directory: CInt = -1
+        let error = duplicate(&directory)
+        if error == ESRCH { return }  // Not an active typed worker root.
+        guard error == 0 else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+        defer { _ = close(directory) }
+        try guest.installProcessWorkingDirectory(directory)
     }
 
     private static func withWorkerDescriptors<Result>(
