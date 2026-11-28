@@ -166,14 +166,14 @@ private final class ProcessBridge {
     }
 
     private(set) var wasi: WASIBridgeToHost
-    private var preparedImage: (wasi: WASIBridgeToHost, environment: [String: String])?
+    private var preparedImage: (wasi: WASIBridgeToHost, environment: [String])?
     private let directory: String
-    private var environment: [String: String]
+    private var environment: [String]
     private var children: Set<pid_t> = []
     private weak var threadCleanup: ThreadCleanup?
     private let maxBytes = 256 * 1024
 
-    private init(wasi: WASIBridgeToHost, directory: String, environment: [String: String]) {
+    private init(wasi: WASIBridgeToHost, directory: String, environment: [String]) {
         self.wasi = wasi
         self.directory = directory
         self.environment = environment
@@ -190,7 +190,8 @@ private final class ProcessBridge {
                     try? guest.close()
                     throw error
                 }
-                let bridge = ProcessBridge(wasi: guest, directory: directory, environment: environment)
+                let envp = environment.map { "\($0.key)=\($0.value)" }
+                let bridge = ProcessBridge(wasi: guest, directory: directory, environment: envp)
                 cleanup.active.append(bridge)
                 bridge.threadCleanup = cleanup
                 return bridge
@@ -346,27 +347,18 @@ private final class ProcessBridge {
             let path = try self.string(memory, offset: arguments[1], length: Int(arguments[2]))
             let argv = try self.vector(memory, offset: arguments[3], count: Int(arguments[4]))
             let envp = try self.vector(memory, offset: arguments[5], count: Int(arguments[6]))
-            var env: [String: String] = [:]
-            for entry in envp {
-                guard let equal = entry.firstIndex(of: "="), equal != entry.startIndex else { throw ABIError.invalid }
-                let key = String(entry[..<equal])
-                // The current WASI bridge takes a dictionary. Do not silently
-                // discard duplicate keys in an explicitly supplied envp.
-                guard env[key] == nil else { throw ABIError.unsupported }
-                env[key] = String(entry[entry.index(after: equal)...])
-            }
             try Self.withoutCancellation {
                 let module = try self.wasi.withProcessExecutable(directory: arguments[0], path: path) { fd in
                     do { return try parseWasm(fileHandle: fd) }
                     catch { throw WASIAbi.Errno.ENOEXEC }
                 }
-                let next = try self.wasi.makeProcessExecBridge(args: argv, environment: env)
+                let next = try self.wasi.makeProcessExecBridge(args: argv, environmentEntries: envp)
                 do { try admit(module, next) }
                 catch {
                     try? next.close()
                     throw WASIAbi.Errno.ENOEXEC
                 }
-                self.preparedImage = (next, env)
+                self.preparedImage = (next, envp)
             }
             return 0 // Converted to a Swift unwind by the import; not returned to the guest.
         }
@@ -477,7 +469,7 @@ private final class ProcessBridge {
         let path = try string(memory, offset: arguments[0], length: Int(arguments[1]))
         let argv = try vector(memory, offset: arguments[2], count: Int(arguments[3]))
         let env = flags & 2 == 0 ? try vector(memory, offset: arguments[4], count: Int(arguments[5]))
-            : environment.map { "\($0.key)=\($0.value)" }
+            : environment
         guard env.count <= 4096, env.reduce(0, { $0 + $1.utf8.count }) <= maxBytes else { throw ABIError.tooBig }
         guard !path.isEmpty, env.allSatisfy({ !$0.hasPrefix("=") && $0.contains("=") && !$0.utf8.contains(0) }) else {
             throw ABIError.invalid
