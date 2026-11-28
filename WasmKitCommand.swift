@@ -139,6 +139,8 @@ private final class RegisteredWASIChild {
     typealias Vector = UnsafePointer<UnsafePointer<CChar>?>?
     typealias Prepare = @convention(c) (UnsafePointer<CChar>, Vector, CInt, CInt, Vector,
         UnsafeRawPointer?, Int, UnsafeRawPointer?, Int, UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt
+    typealias PrepareFork = @convention(c) (UnsafeMutableRawPointer, Vector, CInt, CInt, CInt, Vector,
+        UnsafeRawPointer?, Int, UnsafeRawPointer?, Int, UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt
     typealias Wait = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<CInt>) -> CInt
     typealias Peek = @convention(c) (UnsafeMutableRawPointer) -> CInt
     typealias Release = @convention(c) (UnsafeMutableRawPointer) -> Void
@@ -159,13 +161,15 @@ private final class RegisteredWASIChild {
     deinit { release(handle) }
 
     static func prepare(executable: CInt, cwd: CInt, argv: [String], env: [String],
-                        descriptors: [WASIBridgeToHost.InheritedDescriptor]) throws -> Self {
-        let scope = UnsafeMutableRawPointer(bitPattern: -2)
-        let symbols = ["commit", "reap", "peek", "release", "prepare"].compactMap {
-            dlsym(scope, "herdr_worker_\($0)_registered_child")
+                        descriptors: [WASIBridgeToHost.InheritedDescriptor],
+                        fork: (scope: UnsafeMutableRawPointer, snapshot: CInt)? = nil) throws -> Self {
+        let global = UnsafeMutableRawPointer(bitPattern: -2)
+        let owner = fork == nil ? "worker" : "host"
+        let symbols = ["commit", "reap", "peek", "release"].compactMap {
+            dlsym(global, "herdr_\(owner)_\($0)_registered_child")
         }
-        guard symbols.count == 5 else { throw POSIXError(.ENOTSUP) }
-        let prepare = unsafeBitCast(symbols[4], to: Prepare.self)
+        let name = fork == nil ? "herdr_worker_prepare_registered_child" : "herdr_host_prepare_indexed_fork"
+        guard symbols.count == 4, let prepare = dlsym(global, name) else { throw POSIXError(.ENOTSUP) }
         var records: [CInt] = []
         var metadata = Data()
         func append(_ record: CInt) {
@@ -203,8 +207,14 @@ private final class RegisteredWASIChild {
             (envp + [nil]).withUnsafeBufferPointer { environment in
                 records.withUnsafeBytes { records in
                     metadata.withUnsafeBytes { metadata in
-                        prepare("wasmkit", args.baseAddress, cwd, executable, environment.baseAddress,
+                        if let fork {
+                            return unsafeBitCast(prepare, to: PrepareFork.self)(fork.scope, args.baseAddress,
+                                cwd, executable, fork.snapshot, environment.baseAddress,
                                 records.baseAddress, descriptors.count, metadata.baseAddress, metadata.count, &handle)
+                        }
+                        return unsafeBitCast(prepare, to: Prepare.self)("wasmkit", args.baseAddress,
+                            cwd, executable, environment.baseAddress,
+                            records.baseAddress, descriptors.count, metadata.baseAddress, metadata.count, &handle)
                     }
                 }
             }
@@ -257,6 +267,7 @@ private final class ProcessBridge {
     private var children: Set<pid_t> = []
     private var registered: [pid_t: RegisteredWASIChild] = [:]
     private var pendingRegistered: RegisteredWASIChild?
+    private var hostForkScope: UnsafeMutableRawPointer?
     private weak var threadCleanup: ThreadCleanup?
     private let maxBytes = 256 * 1024
 
@@ -790,6 +801,15 @@ private final class ProcessBridge {
         children.removeAll()
         registered.removeAll()
         pendingRegistered = nil
+        if let scope = hostForkScope {
+            hostForkScope = nil
+            typealias ScopeAction = @convention(c) (UnsafeMutableRawPointer) -> Void
+            for name in ["herdr_host_retire_registered_scope", "herdr_host_release_registered_scope"] {
+                if let action = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) {
+                    unsafeBitCast(action, to: ScopeAction.self)(scope)
+                }
+            }
+        }
         // ios_posix_spawn duplicates the native stdio fds. A background reap
         // per PID keeps guest exit and sibling reaps independent of teardown.
         for child in remaining {
@@ -803,6 +823,57 @@ private final class ProcessBridge {
                 _ = ios_wait4(child, &status, 0, nil, nil)
             }
         }
+    }
+
+    func forkFromHost(image: [UInt8], checkpoint: [UInt8], argv: [String]) -> Int32 {
+        typealias Scope = @convention(c) () -> UnsafeMutableRawPointer?
+        let global = UnsafeMutableRawPointer(bitPattern: -2)
+        do {
+            return try Self.withoutCancellation {
+                if hostForkScope == nil {
+                    guard let create = dlsym(global, "herdr_host_registered_scope"),
+                          let scope = unsafeBitCast(create, to: Scope.self)() else { throw POSIXError(.ENOTSUP) }
+                    hostForkScope = scope
+                }
+                guard let scope = hostForkScope else { throw POSIXError(.ENOTSUP) }
+                return try Self.withTemporaryBytes(image) { executable in
+                    try Self.withTemporaryBytes(checkpoint) { snapshot in
+                        try wasi.withProcessDescriptorSnapshot { entries, cwd in
+                            let child = try RegisteredWASIChild.prepare(executable: executable, cwd: cwd,
+                                argv: argv, env: environment, descriptors: entries, fork: (scope, snapshot))
+                            var pid: pid_t = 0
+                            let error = child.commit(child.handle, &pid)
+                            guard error == 0, pid > 0 else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+                            registered[pid] = child
+                            children.insert(pid)
+                            return pid
+                        }
+                    }
+                }
+            }
+        } catch let error as POSIXError { return wasiError(error.code.rawValue) }
+        catch let error as WASIAbi.Errno { return -Int32(error.rawValue) }
+        catch { return wasiError(EIO) }
+    }
+
+    private static func withTemporaryBytes<Result>(_ bytes: [UInt8], _ body: (CInt) throws -> Result) throws -> Result {
+        var path = Array((NSTemporaryDirectory() + "/ashell-fork.XXXXXXXX").utf8CString)
+        let fd = mkstemp(&path)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { _ = close(fd) }
+        guard unlink(&path) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        try bytes.withUnsafeBytes { buffer in
+            var offset = 0
+            while offset < buffer.count {
+                let count = pwrite(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset, off_t(offset))
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                offset += count
+            }
+        }
+        return try body(fd)
     }
 
     private func wasiError(_ error: Int32) -> Int32 {
@@ -846,6 +917,11 @@ private final class ForkRun {
         let stack: Value
     }
 
+    struct IndexedSource {
+        let bytes: [UInt8]
+        let arguments: [String]
+    }
+
     private struct PreparedImage {
         let module: Module
         let store: Store
@@ -858,8 +934,12 @@ private final class ForkRun {
     private var prepared: PreparedImage?
     private var entered = false
     private let prelude: ForkPrelude?
+    private let indexedSource: IndexedSource?
 
-    init(prelude: ForkPrelude? = nil) { self.prelude = prelude }
+    init(prelude: ForkPrelude? = nil, indexedSource: IndexedSource? = nil) {
+        self.prelude = prelude
+        self.indexedSource = indexedSource
+    }
 
     private func fork(_ caller: borrowing Caller, data: UInt32, length: UInt32) throws -> Int32 {
         guard let instance = caller.instance else { return Self.unsupported }
@@ -965,8 +1045,8 @@ private final class ForkRun {
     }
 
     private static func initialImage(_ module: Module, processes: ProcessBridge, tty: TTYBridge,
-                                     heldImage: Bool) throws -> PreparedImage {
-        let run = ForkRun()
+                                     heldImage: Bool, indexedSource: IndexedSource?) throws -> PreparedImage {
+        let run = ForkRun(indexedSource: indexedSource)
         let store = Store(engine: Engine())
         return PreparedImage(module: module, store: store,
                              instance: try run.instantiate(module, store: store, processes: processes, tty: tty,
@@ -993,7 +1073,7 @@ private final class ForkRun {
     }
 
     static func execute(_ module: Module, processes: ProcessBridge, tty: TTYBridge, heldImage: Bool = false,
-                        continuation: IndexedWASIFork? = nil) throws -> UInt32 {
+                        continuation: IndexedWASIFork? = nil, indexedSource: IndexedSource? = nil) throws -> UInt32 {
         var image: PreparedImage
         if let continuation {
             let run = ForkRun()
@@ -1001,7 +1081,7 @@ private final class ForkRun {
             image = PreparedImage(module: module, store: store,
                 instance: try run.instantiate(module, store: store, processes: processes, tty: tty, continuation: continuation), run: run)
         } else {
-            image = try initialImage(module, processes: processes, tty: tty, heldImage: heldImage)
+            image = try initialImage(module, processes: processes, tty: tty, heldImage: heldImage, indexedSource: indexedSource)
         }
         var pending = continuation
         while true {
@@ -1045,12 +1125,32 @@ private final class ForkRun {
             }
             guard valid else { throw InvalidContinuation.bounds }
             // Validate the allocation bound again after executing the guest's unwind exports.
-            let result = memory.byteCount <= Self.maxMemory
-                ? executeChild(image.module, store: image.store, processes: processes, tty: tty, saved: saved, memory: memory)
-                : -48
+            let result: Int32
+            if memory.byteCount > Self.maxMemory {
+                result = -48
+            } else if let indexedSource {
+                result = cloneIndexed(parent, saved: saved, source: indexedSource, processes: processes)
+            } else {
+                result = executeChild(image.module, store: image.store, processes: processes, tty: tty, saved: saved, memory: memory)
+            }
             status = try rewind(parent, saved: saved, result: result, wasi: processes.wasi)
         }
         return status
+    }
+
+    private func cloneIndexed(_ instance: Instance, saved: Capture, source: IndexedSource, processes: ProcessBridge) -> Int32 {
+        let digest = Array(SHA256.hash(data: Data(source.bytes)))
+        do {
+            let snapshot = try instance.captureIndexedForkStore(imageSHA256: digest)
+            try snapshot.validateAsyncifyRewind(data: saved.data, length: saved.length, stackPointer: saved.stack.i32)
+            var checkpoint = Array("ASW1".utf8)
+            for word in [saved.data, saved.length, saved.stack.i32] {
+                var bits = word.littleEndian
+                withUnsafeBytes(of: &bits) { checkpoint.append(contentsOf: $0) }
+            }
+            checkpoint += snapshot.encode()
+            return processes.forkFromHost(image: source.bytes, checkpoint: checkpoint, argv: source.arguments)
+        } catch { return Self.unsupported }
     }
 
     private func executeChild(_ module: Module, store: Store, processes: ProcessBridge, tty: TTYBridge,
@@ -1455,6 +1555,7 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
         let module: Module
         var arguments: [String]
         let environment: [String]
+        var indexedSource: ForkRun.IndexedSource?
         if let (continuation, entries) = indexed {
             guard !args.isEmpty else { throw POSIXError(.EINVAL) }
             module = continuation.module
@@ -1470,10 +1571,22 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
                 fputs("Usage: wasmkit file.wasm\nExecutes webAssembly file.\n", thread_stdout)
                 return -1
             }
-            module = try parseWasm(filePath: args[1])
+            let input = try parseWasm(filePath: args[1])
             arguments = Array(args.dropFirst())
             if arguments[0].hasSuffix(".wasm3") {
                 arguments[0].removeLast(".wasm3".count)
+            }
+            if input.exports.contains(where: { $0.name == "__ashell_fork_v1_memory" }) {
+                // Keep the same bytes the parent will execute, not a reopened path at fork time.
+                let fd = open(args[1], O_RDONLY | O_CLOEXEC)
+                guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                defer { _ = close(fd) }
+                let bytes = try HeldWASIImage.readBytes(fd)
+                module = try parseWasm(bytes: bytes)
+                try module.validateIndexedForkProjection()
+                indexedSource = ForkRun.IndexedSource(bytes: bytes, arguments: arguments)
+            } else {
+                module = input
             }
             var legacyEnvironment: [String: String] = [:]
             for case let entry as String in environmentAsArray() ?? [] {
@@ -1486,7 +1599,9 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
             let currentDirectory = FileManager().currentDirectoryPath
             let tty = TTYBridge()
             defer { tty.restore() }
-            let needsSpawnDirectory = module.imports.contains { $0.module == "ashell_v1" && $0.name == "process_spawn_at" }
+            let needsSpawnDirectory = indexedSource != nil || module.imports.contains {
+                $0.module == "ashell_v1" && $0.name == "process_spawn_at"
+            }
             let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment,
                                                    needsSpawnDirectory: needsSpawnDirectory) { defaults in
                 guard (held == nil && indexed == nil) || defaults == .exact else { throw POSIXError(.EINVAL) }
@@ -1501,7 +1616,7 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
             }
             defer { processes.finish() }
             let exitCode = try ForkRun.execute(module, processes: processes, tty: tty, heldImage: held != nil,
-                                               continuation: indexed?.0)
+                                               continuation: indexed?.0, indexedSource: indexedSource)
             try processes.wasi.close()
             if (exitCode != 0) {
                 // fputs("wasmkit: \(String(cString: strerror(Int32(exitCode))), default: "unknown error \(exitCode)")\n", thread_stdout)
