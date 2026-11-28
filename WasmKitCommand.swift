@@ -133,6 +133,85 @@ private final class ForkPrelude {
 private struct ForkAdmission: Error {}
 private struct ExecReady: Error {}
 
+private final class RegisteredWASIChild {
+    typealias Vector = UnsafePointer<UnsafePointer<CChar>?>?
+    typealias Prepare = @convention(c) (UnsafePointer<CChar>, Vector, CInt, CInt, Vector,
+        UnsafeRawPointer?, Int, UnsafeRawPointer?, Int, UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt
+    typealias Wait = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<CInt>) -> CInt
+    typealias Peek = @convention(c) (UnsafeMutableRawPointer) -> CInt
+    typealias Release = @convention(c) (UnsafeMutableRawPointer) -> Void
+    let handle: UnsafeMutableRawPointer
+    let commit: Wait
+    let reap: Wait
+    let peek: Peek
+    private let release: Release
+
+    private init(handle: UnsafeMutableRawPointer, symbols: [UnsafeMutableRawPointer]) {
+        self.handle = handle
+        commit = unsafeBitCast(symbols[0], to: Wait.self)
+        reap = unsafeBitCast(symbols[1], to: Wait.self)
+        peek = unsafeBitCast(symbols[2], to: Peek.self)
+        release = unsafeBitCast(symbols[3], to: Release.self)
+    }
+
+    deinit { release(handle) }
+
+    static func prepare(executable: CInt, cwd: CInt, argv: [String], env: [String],
+                        descriptors: [WASIBridgeToHost.InheritedDescriptor]) throws -> Self {
+        let scope = UnsafeMutableRawPointer(bitPattern: -2)
+        let symbols = ["commit", "reap", "peek", "release", "prepare"].compactMap {
+            dlsym(scope, "herdr_worker_\($0)_registered_child")
+        }
+        guard symbols.count == 5 else { throw POSIXError(.ENOTSUP) }
+        let prepare = unsafeBitCast(symbols[4], to: Prepare.self)
+        var records: [CInt] = []
+        var metadata = Data()
+        func append(_ record: CInt) {
+            var bits = record.littleEndian
+            withUnsafeBytes(of: &bits) { metadata.append(contentsOf: $0) }
+        }
+        append(-1)
+        append(-2) // Complete table, including closed and absent stdio.
+        for entry in descriptors {
+            guard let slot = CInt(exactly: entry.slot) else { throw POSIXError(.EBADF) }
+            var flags = entry.closeOnExec ? FD_CLOEXEC : 0
+            if let access = entry.guestAccess {
+                if access.contains(.read) { flags |= 0x100 }
+                if access.contains(.write) { flags |= 0x200 }
+            }
+            records += [entry.descriptor, slot, flags]
+            if case .directory(let label) = entry.kind {
+                append(slot)
+                if let label {
+                    guard label.utf8.count < 256 * 1024 else { throw POSIXError(.E2BIG) }
+                    append(CInt(label.utf8.count + 1))
+                    metadata.append(contentsOf: label.utf8)
+                    metadata.append(0)
+                } else { append(-1) }
+            }
+        }
+        let args = argv.map { strdup($0) }
+        let environment = env.map { strdup($0) }
+        defer { args.forEach { free($0) }; environment.forEach { free($0) } }
+        guard !args.contains(nil), !environment.contains(nil) else { throw POSIXError(.ENOMEM) }
+        let argv = args.map { UnsafePointer($0!) } as [UnsafePointer<CChar>?]
+        let envp = environment.map { UnsafePointer($0!) } as [UnsafePointer<CChar>?]
+        var handle: UnsafeMutableRawPointer?
+        let error = (argv + [nil]).withUnsafeBufferPointer { args in
+            (envp + [nil]).withUnsafeBufferPointer { environment in
+                records.withUnsafeBytes { records in
+                    metadata.withUnsafeBytes { metadata in
+                        prepare("wasmkit", args.baseAddress, cwd, executable, environment.baseAddress,
+                                records.baseAddress, descriptors.count, metadata.baseAddress, metadata.count, &handle)
+                    }
+                }
+            }
+        }
+        guard error == 0, let handle else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+        return Self(handle: handle, symbols: symbols)
+    }
+}
+
 private final class ProcessBridge {
     private enum ABIError: Int32, Error {
         case tooBig = 1, unavailable = 6, fault = 21, encoding = 25, invalid = 28, unsupported = 58
@@ -174,6 +253,8 @@ private final class ProcessBridge {
     private let directory: String
     private var environment: [String]
     private var children: Set<pid_t> = []
+    private var registered: [pid_t: RegisteredWASIChild] = [:]
+    private var pendingRegistered: RegisteredWASIChild?
     private weak var threadCleanup: ThreadCleanup?
     private let maxBytes = 256 * 1024
 
@@ -183,7 +264,7 @@ private final class ProcessBridge {
         self.environment = environment
     }
 
-    static func make(directory: String, environment: [String],
+    static func make(directory: String, environment: [String], needsSpawnDirectory: Bool,
                      wasi: (WorkerDescriptorDefaults) throws -> WASIBridgeToHost) throws -> ProcessBridge {
         try withoutCancellation {
             let cleanup = try ThreadCleanup.current()
@@ -192,6 +273,12 @@ private final class ProcessBridge {
                 do {
                     try guest.installInheritedProcessDescriptors(snapshot)
                     try installWorkerWorkingDirectory(in: guest)
+                    if needsSpawnDirectory && !guest.hasProcessWorkingDirectory {
+                        let fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                        defer { _ = close(fd) }
+                        try guest.installProcessWorkingDirectory(fd)
+                    }
                 } catch {
                     try? guest.close()
                     throw error
@@ -301,6 +388,13 @@ private final class ProcessBridge {
     }
 
     func link(to imports: inout Imports, store: Store, prelude: ForkPrelude? = nil) {
+        imports.define(module: "ashell_v1", name: "process_spawn_at",
+                       Function(store: store, parameters: Array(repeating: .i32, count: 10), results: [.i32]) { caller, args in
+            self.call(caller: caller) { memory in
+                guard prelude == nil else { throw ABIError.unsupported }
+                return try self.spawnAt(memory: memory, values: args.map(\.i32))
+            }
+        })
         imports.define(module: "ashell_v1", name: "process_spawn",
                        Function(store: store, parameters: Array(repeating: .i32, count: 10), results: [.i32]) { caller, args in
             let values = self.call(caller: caller) { try self.spawn(memory: $0, arguments: args.map(\.i32), prelude: prelude) }
@@ -417,6 +511,7 @@ private final class ProcessBridge {
         do { return [.i32(UInt32(bitPattern: try body(memory)))] }
         catch let error as ABIError { return [.i32(UInt32(bitPattern: -error.rawValue))] }
         catch let error as WASIAbi.Errno { return [.i32(UInt32(bitPattern: -Int32(error.rawValue)))] }
+        catch let error as POSIXError { return [.i32(UInt32(bitPattern: wasiError(error.code.rawValue)))] }
         catch { return [.i32(UInt32(bitPattern: -29))] }
     }
 
@@ -547,6 +642,68 @@ private final class ProcessBridge {
         }
     }
 
+    private func spawnAt(memory: Memory, values: [UInt32]) throws -> Int32 {
+        let output = values[9]
+        guard output != 0 else { throw ABIError.fault }
+        try check(memory, offset: output, length: 4)
+        let path = try string(memory, offset: values[1], length: Int(values[2]))
+        let argv = try vector(memory, offset: values[3], count: Int(values[4]))
+        let env = try vector(memory, offset: values[5], count: Int(values[6]))
+        guard !argv.isEmpty, env.allSatisfy({ !$0.hasPrefix("=") && $0.contains("=") }) else { throw ABIError.invalid }
+        let count = Int(values[8])
+        guard count <= 256 else { throw ABIError.tooBig }
+        try check(memory, offset: values[7], length: count * 12)
+        let actions: [(UInt32, UInt32, UInt32)] = count == 0 ? [] :
+            memory.withUnsafeBufferPointer(offset: UInt(values[7]), count: count * 12) { bytes in
+                (0..<count).map { index in
+                    let base = index * 12
+                    return (0..<3).map { UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: base + $0 * 4, as: UInt32.self)) }
+                }.map { ($0[0], $0[1], $0[2]) }
+            }
+        try Self.withoutCancellation {
+            pendingRegistered = try wasi.withProcessExecutable(directory: values[0], path: path) { image in
+                do { try ForkRun.checkHeldImage(HeldWASIImage.readModule(image), processes: self) }
+                catch { throw WASIAbi.Errno.ENOEXEC }
+                return try wasi.withProcessDescriptorSnapshot { receipts, cwd in
+                    var live = Dictionary(uniqueKeysWithValues: receipts.map { ($0.slot, $0) })
+                    for (operation, source, target) in actions {
+                        switch operation {
+                        case 1:
+                            guard target < UInt32(Int32.max), let entry = live[source] else { throw WASIAbi.Errno.EBADF }
+                            var kind = entry.kind
+                            if target != source, case .directory = kind { kind = .directory(preopen: nil) }
+                            live[target] = .init(descriptor: entry.descriptor, slot: target, closeOnExec: false,
+                                                 kind: kind, guestAccess: entry.guestAccess)
+                        case 2:
+                            guard live.removeValue(forKey: source) != nil else { throw WASIAbi.Errno.EBADF }
+                        default: throw ABIError.invalid
+                        }
+                    }
+                    let entries = live.values.filter { !$0.closeOnExec }.sorted { $0.slot < $1.slot }
+                    return try RegisteredWASIChild.prepare(executable: image, cwd: cwd, argv: argv, env: env, descriptors: entries)
+                }
+            }
+        }
+        // A transport failure is not a failed launch. Hold the original job
+        // across receipt retries, including through cancellation cleanup.
+        while true {
+            let result = Self.withoutCancellation {
+                guard let job = pendingRegistered else { return wasiError(ECHILD) }
+                var pid: pid_t = 0
+                let error = job.commit(job.handle, &pid)
+                if error == EINPROGRESS { return error }
+                pendingRegistered = nil
+                guard error == 0, pid > 0 else { return wasiError(error == 0 ? EIO : error) }
+                registered[pid] = job
+                children.insert(pid)
+                write(pid, to: memory, at: output)
+                return 0
+            }
+            if result != EINPROGRESS { return result }
+            usleep(20_000)
+        }
+    }
+
     private func wait(memory: Memory, child: pid_t, flags: UInt32, output: UInt32) throws -> Int32 {
         let peek = flags == 2
         guard peek || flags & ~1 == 0 else { throw ABIError.invalid }
@@ -560,6 +717,15 @@ private final class ProcessBridge {
             for candidate in candidates {
                 let (result, status, error) = Self.withoutCancellation {
                     var status: Int32 = 0
+                    if let job = registered[candidate] {
+                        let receipt = peek ? job.peek(job.handle) : job.reap(job.handle, &status)
+                        let error = receipt < 0 ? -receipt : 0
+                        if (!peek && receipt > 0) || error == ECHILD || error == ESRCH {
+                            registered.removeValue(forKey: candidate)
+                            children.remove(candidate)
+                        }
+                        return (receipt > 0 ? candidate : receipt, status, error)
+                    }
                     let result = peek ? ios_peek_worker(candidate) : ios_wait4(candidate, &status, WNOHANG, nil, nil)
                     let error = result < 0 ? errno : 0
                     if (!peek && result > 0) || error == ECHILD || error == ESRCH { children.remove(candidate) }
@@ -583,6 +749,7 @@ private final class ProcessBridge {
         guard (0..<65).contains(signal) else { throw ABIError.invalid }
         guard child > 0 else { throw ABIError.unsupported }
         guard children.contains(child) else { return wasiError(ESRCH) }
+        if registered[child] != nil { return signal == 0 ? 0 : wasiError(ENOTSUP) }
         // The allowed wasi-libc signals use the same numbers on Darwin.
         switch signal {
         case 0, 1, 2, 3, 9, 15:
@@ -617,8 +784,10 @@ private final class ProcessBridge {
     }
 
     private func retireRemainingChildren() {
-        let remaining = children
+        let remaining = children.subtracting(registered.keys)
         children.removeAll()
+        registered.removeAll()
+        pendingRegistered = nil
         // ios_posix_spawn duplicates the native stdio fds. A background reap
         // per PID keeps guest exit and sibling reaps independent of teardown.
         for child in remaining {
@@ -780,6 +949,14 @@ private final class ForkRun {
         return try wasi.start(instance)
     }
 
+    static func checkHeldImage(_ module: Module, processes: ProcessBridge) throws {
+        let guest = try WASIBridgeToHost(args: [], environmentEntries: [], fileSystemOptions: .hostForCommandThread())
+        defer { try? guest.close() }
+        let run = ForkRun()
+        _ = try run.instantiate(module, store: Store(engine: Engine()), processes: processes, tty: TTYBridge(),
+                                replacementWASI: guest)
+    }
+
     private static func initialImage(_ module: Module, processes: ProcessBridge, tty: TTYBridge,
                                      heldImage: Bool) throws -> PreparedImage {
         let run = ForkRun()
@@ -877,7 +1054,7 @@ private struct HeldWASIImage {
         return try Self(module: readModule(fd), environment: entries)
     }
 
-    private static func readModule(_ fd: CInt) throws -> Module {
+    fileprivate static func readModule(_ fd: CInt) throws -> Module {
         var image = stat()
         guard fstat(fd, &image) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard (image.st_mode & S_IFMT) == S_IFREG, image.st_size > 0 else { throw POSIXError(.ENOEXEC) }
@@ -934,7 +1111,9 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
             let currentDirectory = FileManager().currentDirectoryPath
             let tty = TTYBridge()
             defer { tty.restore() }
-            let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment) { defaults in
+            let needsSpawnDirectory = module.imports.contains { $0.module == "ashell_v1" && $0.name == "process_spawn_at" }
+            let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment,
+                                                   needsSpawnDirectory: needsSpawnDirectory) { defaults in
                 guard held == nil || defaults == .exact else { throw POSIXError(.EINVAL) }
                 var fileSystem = WASIBridgeToHost.FileSystemOptions.hostForCommandThread()
                 if defaults != .exact {
