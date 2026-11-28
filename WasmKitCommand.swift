@@ -252,11 +252,17 @@ private final class ProcessBridge {
         let snapshot = try (0..<count).map { index -> WASIBridgeToHost.InheritedDescriptor in
             let base = index * 3
             let flags = entries[base + 2]
-            guard let slot = UInt32(exactly: entries[base + 1]), flags & ~FD_CLOEXEC == 0 else {
+            // The transfer bits are independent of the Darwin description and FD_CLOEXEC.
+            let read: CInt = 0x100, write: CInt = 0x200
+            guard let slot = UInt32(exactly: entries[base + 1]), flags & ~(FD_CLOEXEC | read | write) == 0 else {
                 throw POSIXError(.EINVAL)
             }
             let kind = directories.removeValue(forKey: slot) ?? .file
-            return .init(descriptor: entries[base], slot: slot, closeOnExec: flags & FD_CLOEXEC != 0, kind: kind)
+            var access: FileAccessMode = []
+            if flags & read != 0 { access.insert(.read) }
+            if flags & write != 0 { access.insert(.write) }
+            return .init(descriptor: entries[base], slot: slot, closeOnExec: flags & FD_CLOEXEC != 0,
+                         kind: kind, guestAccess: access.isEmpty ? nil : access)
         }
         guard directories.isEmpty else { throw POSIXError(.EINVAL) }
         return try body(snapshot, defaults)
