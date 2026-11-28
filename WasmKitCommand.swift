@@ -80,6 +80,10 @@ final class TTYBridge {
 
 // Host side of ashell_v1 process and descriptor imports. The native runtime
 // reserves worker PIDs until reap; this bridge limits waits to this guest.
+private enum WorkerDescriptorDefaults {
+    case legacy, stdioOnly, exact
+}
+
 private final class ForkPrelude {
     let wasi: WASIBridgeToHost
     var aliases: [UInt32: UInt32] = [:]
@@ -180,11 +184,11 @@ private final class ProcessBridge {
     }
 
     static func make(directory: String, environment: [String: String],
-                     wasi: (Bool) throws -> WASIBridgeToHost) throws -> ProcessBridge {
+                     wasi: (WorkerDescriptorDefaults) throws -> WASIBridgeToHost) throws -> ProcessBridge {
         try withoutCancellation {
             let cleanup = try ThreadCleanup.current()
-            return try withWorkerDescriptors { snapshot, hasExactPreopens in
-                let guest = try wasi(hasExactPreopens)
+            return try withWorkerDescriptors { snapshot, defaults in
+                let guest = try wasi(defaults)
                 do {
                     try guest.installInheritedProcessDescriptors(snapshot)
                     try installWorkerWorkingDirectory(in: guest)
@@ -215,7 +219,7 @@ private final class ProcessBridge {
     }
 
     private static func withWorkerDescriptors<Result>(
-        _ body: ([WASIBridgeToHost.InheritedDescriptor], Bool) throws -> Result
+        _ body: ([WASIBridgeToHost.InheritedDescriptor], WorkerDescriptorDefaults) throws -> Result
     ) throws -> Result {
         typealias Take = @convention(c) (UnsafeMutableRawPointer?, Int, UnsafeMutablePointer<Int>) -> CInt
         typealias TakeCapabilities = @convention(c) (UnsafeMutableRawPointer?, Int, UnsafeMutablePointer<Int>,
@@ -236,7 +240,7 @@ private final class ProcessBridge {
             let take = unsafeBitCast(symbol, to: Take.self)
             return take(buffer.baseAddress, capacity, &count)
         }
-        if result == ESRCH { return try body([], false) } // Existing top-level invocations have no typed lane.
+        if result == ESRCH { return try body([], .legacy) } // Existing top-level invocations have no typed lane.
         guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EIO) }
         precondition(count <= capacity && count >= 0)
         defer {
@@ -244,7 +248,7 @@ private final class ProcessBridge {
             for index in 0..<count { _ = close(entries[index * 3]) }
         }
         guard (metadata == nil) == (size == 0), (0...256 * 1024).contains(size) else { throw POSIXError(.EINVAL) }
-        var directories = try directoryMetadata(UnsafeRawBufferPointer(start: metadata, count: size))
+        var (directories, defaults) = try directoryMetadata(UnsafeRawBufferPointer(start: metadata, count: size))
         let snapshot = try (0..<count).map { index -> WASIBridgeToHost.InheritedDescriptor in
             let base = index * 3
             let flags = entries[base + 2]
@@ -255,11 +259,13 @@ private final class ProcessBridge {
             return .init(descriptor: entries[base], slot: slot, closeOnExec: flags & FD_CLOEXEC != 0, kind: kind)
         }
         guard directories.isEmpty else { throw POSIXError(.EINVAL) }
-        return try body(snapshot, size > 0)
+        return try body(snapshot, defaults)
     }
 
-    private static func directoryMetadata(_ bytes: UnsafeRawBufferPointer) throws -> [UInt32: WASIBridgeToHost.InheritedDescriptor.Kind] {
+    private static func directoryMetadata(_ bytes: UnsafeRawBufferPointer) throws
+        -> ([UInt32: WASIBridgeToHost.InheritedDescriptor.Kind], WorkerDescriptorDefaults) {
         var result: [UInt32: WASIBridgeToHost.InheritedDescriptor.Kind] = [:]
+        var defaults: WorkerDescriptorDefaults = bytes.isEmpty ? .legacy : .stdioOnly
         var previous: Int32 = 2 // stdio cannot name a preopen
         var offset = 0
         while offset < bytes.count {
@@ -268,8 +274,9 @@ private final class ProcessBridge {
             guard bytes.count - offset >= 8 else { throw POSIXError(.EINVAL) }
             let slot = Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: Int32.self))
             let size = Int(Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 4, as: Int32.self)))
-            if offset == 0, slot == -1, size == -1 {
-                offset += 8  // Explicit exact table, potentially no preopens.
+            if offset == 0, slot == -1, size == -1 || size == -2 {
+                if size == -2 { defaults = .exact }
+                offset += 8
                 continue
             }
             guard slot > previous else { throw POSIXError(.EINVAL) }
@@ -285,7 +292,7 @@ private final class ProcessBridge {
             result[UInt32(slot)] = .directory(preopen: label)
             offset += size
         }
-        return result
+        return (result, defaults)
     }
 
     func link(to imports: inout Imports, store: Store, prelude: ForkPrelude? = nil) {
@@ -876,13 +883,15 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
             let currentDirectory = FileManager().currentDirectoryPath
             let tty = TTYBridge()
             defer { tty.restore() }
-            let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment) { hasExactPreopens in
-                let fileSystem = WASIBridgeToHost.FileSystemOptions.hostForCommandThread()
-                    .withStdio(stdin: fileno(thread_stdin), stdout: fileno(thread_stdout), stderr: fileno(thread_stderr))
-                // A directory-aware snapshot supplies its preopens at their exact slots.
-                // Do not reopen the default / in its place. Legacy launches keep /.
-                return try WASIBridgeToHost(args: arguments, environment: environment,
-                    fileSystem: hasExactPreopens ? fileSystem : fileSystem.withPreopens([.init(guestPath: "/", hostPath: "/")]))
+            let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment) { defaults in
+                var fileSystem = WASIBridgeToHost.FileSystemOptions.hostForCommandThread()
+                if defaults != .exact {
+                    fileSystem = fileSystem.withStdio(stdin: fileno(thread_stdin), stdout: fileno(thread_stdout), stderr: fileno(thread_stderr))
+                }
+                if defaults == .legacy {
+                    fileSystem = fileSystem.withPreopens([.init(guestPath: "/", hostPath: "/")])
+                }
+                return try WASIBridgeToHost(args: arguments, environment: environment, fileSystem: fileSystem)
             }
             defer { processes.finish() }
             let exitCode = try ForkRun.execute(module, processes: processes, tty: tty)
