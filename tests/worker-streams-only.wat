@@ -1,0 +1,11 @@
+(module
+  (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $stat (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 64) "ambient")
+  (func (export "_start")
+    (if (call $stat (i32.const 0) (i32.const 0))
+      (then (call $exit (i32.const 91))))
+    (if (i32.eqz (call $mkdir (i32.const 3) (i32.const 64) (i32.const 7)))
+      (then (call $exit (i32.const 92))))))
