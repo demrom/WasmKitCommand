@@ -146,6 +146,9 @@ private final class RegisteredWASIChild {
     typealias Vector = UnsafePointer<UnsafePointer<CChar>?>?
     typealias Prepare = @convention(c) (UnsafePointer<CChar>, Vector, CInt, CInt, Vector,
         UnsafeRawPointer?, Int, UnsafeRawPointer?, Int, UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt
+    typealias PrepareWASI = @convention(c) (UnsafePointer<CChar>, Vector, CInt, CInt, Vector,
+        UnsafeRawPointer?, Int, UnsafeRawPointer?, Int, UnsafeRawPointer,
+        UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt
     typealias PrepareFork = @convention(c) (UnsafeMutableRawPointer, Vector, CInt, CInt, CInt, Vector,
         UnsafeRawPointer?, Int, UnsafeRawPointer?, Int, UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt
     typealias Wait = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<CInt>) -> CInt
@@ -169,13 +172,15 @@ private final class RegisteredWASIChild {
 
     static func prepare(image: String = "wasmkit", executable: CInt, cwd: CInt, argv: [String], env: [String],
                         descriptors: [WASIBridgeToHost.InheritedDescriptor],
+                        setup: [UInt32]? = nil,
                         fork: (scope: UnsafeMutableRawPointer, snapshot: CInt)? = nil) throws -> Self {
         let global = UnsafeMutableRawPointer(bitPattern: -2)
         let owner = fork == nil ? "worker" : "host"
         let symbols = ["commit", "reap", "peek", "release"].compactMap {
             dlsym(global, "herdr_\(owner)_\($0)_registered_child")
         }
-        let name = fork == nil ? "herdr_worker_prepare_registered_child" : "herdr_host_prepare_indexed_fork"
+        let name = setup != nil ? "herdr_worker_prepare_wasi_child"
+            : fork == nil ? "herdr_worker_prepare_registered_child" : "herdr_host_prepare_indexed_fork"
         guard symbols.count == 4, let prepare = dlsym(global, name) else { throw POSIXError(.ENOTSUP) }
         var handle: UnsafeMutableRawPointer?
         let error = try withEncoded(argv: argv, env: env, descriptors: descriptors) { args, environment, records, metadata in
@@ -183,6 +188,13 @@ private final class RegisteredWASIChild {
                 return unsafeBitCast(prepare, to: PrepareFork.self)(fork.scope, args,
                     cwd, executable, fork.snapshot, environment,
                     records.baseAddress, descriptors.count, metadata.baseAddress, metadata.count, &handle)
+            }
+            if let setup {
+                return setup.withUnsafeBytes { attributes in
+                    unsafeBitCast(prepare, to: PrepareWASI.self)(image, args, cwd, executable, environment,
+                        records.baseAddress, descriptors.count, metadata.baseAddress, metadata.count,
+                        attributes.baseAddress!, &handle)
+                }
             }
             return unsafeBitCast(prepare, to: Prepare.self)(image, args,
                 cwd, executable, environment,
@@ -238,7 +250,7 @@ private final class RegisteredWASIChild {
 
 private enum ProcessControl: Int32 {
     case getPID, getParentPID, getGroup, setGroup, getSession, setSession, signal
-    case umask, getPriority, setPriority, ignoreHup
+    case umask, getPriority, setPriority, ignoreHup, spawnSignalState
 }
 
 private final class ProcessBridge {
@@ -718,15 +730,25 @@ private final class ProcessBridge {
         let env = try vector(memory, offset: values[5], count: Int(values[6]))
         guard !argv.isEmpty, env.allSatisfy({ !$0.hasPrefix("=") && $0.contains("=") }) else { throw ABIError.invalid }
         let count = Int(values[8])
-        guard count <= 256 else { throw ABIError.tooBig }
+        guard count <= 259 else { throw ABIError.tooBig }
         try check(memory, offset: values[7], length: count * 12)
-        let actions: [(UInt32, UInt32, UInt32)] = count == 0 ? [] :
+        var actions: [(UInt32, UInt32, UInt32)] = count == 0 ? [] :
             memory.withUnsafeMutableBufferPointer(offset: UInt(values[7]), count: count * 12) { bytes in
                 (0..<count).map { index in
                     let base = index * 12
                     return (0..<3).map { UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: base + $0 * 4, as: UInt32.self)) }
                 }.map { ($0[0], $0[1], $0[2]) }
             }
+        var setup: [UInt32]?
+        if actions.last?.0 == 5 {
+            guard actions.count >= 3 else { throw ABIError.invalid }
+            let trailer = Array(actions.suffix(3))
+            guard trailer.map(\.0) == [3, 4, 5] else { throw ABIError.invalid }
+            // herdr_wasi_spawn_setup uses two i32 words followed by two u64s.
+            setup = trailer.flatMap { [$0.1, $0.2] }
+            actions.removeLast(3)
+        }
+        guard actions.count <= 256 else { throw ABIError.tooBig }
         try Self.withoutCancellation {
             pendingRegistered = try wasi.withProcessExecutable(directory: values[0], path: path) { image in
                 if imageName == "wasmkit" {
@@ -752,7 +774,7 @@ private final class ProcessBridge {
                     }
                     let entries = live.values.filter { !$0.closeOnExec }.sorted { $0.slot < $1.slot }
                     return try RegisteredWASIChild.prepare(image: imageName, executable: image, cwd: cwd,
-                                                           argv: argv, env: env, descriptors: entries)
+                                                           argv: argv, env: env, descriptors: entries, setup: setup)
                 }
             }
         }
