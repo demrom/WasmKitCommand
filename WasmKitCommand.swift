@@ -238,6 +238,7 @@ private final class RegisteredWASIChild {
 
 private enum ProcessControl: Int32 {
     case getPID, getParentPID, getGroup, setGroup, getSession, setSession, signal
+    case umask, getPriority, setPriority
 }
 
 private final class ProcessBridge {
