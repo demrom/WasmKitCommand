@@ -250,7 +250,7 @@ private final class RegisteredWASIChild {
 
 private enum ProcessControl: Int32 {
     case getPID, getParentPID, getGroup, setGroup, getSession, setSession, signal
-    case umask, getPriority, setPriority, ignoreHup, spawnSignalState
+    case umask, getPriority, setPriority, ignoreHup, spawnSignalState, signalPoll
 }
 
 private final class ProcessBridge {
@@ -550,6 +550,7 @@ private final class ProcessBridge {
     func commitExec() {
         Self.withoutCancellation {
             guard let preparedImage else { preconditionFailure("exec commit requires a prepared image") }
+            _ = brokerControl(.signalPoll, target: 0, value: 0)
             let old = wasi
             wasi = preparedImage.wasi
             environment = preparedImage.environment
@@ -935,7 +936,8 @@ private final class ProcessBridge {
                 typealias Worker = @convention(c) (Int32, pid_t, Int32) -> Int32
                 return unsafeBitCast(call, to: Worker.self)(operation.rawValue, target, value)
             }
-            guard let call = dlsym(global, "herdr_host_process_control"), let scope = openHostScope() else { return -ENOTSUP }
+            guard operation != .signalPoll, let call = dlsym(global, "herdr_host_process_control"),
+                  let scope = openHostScope() else { return -ENOTSUP }
             typealias Host = @convention(c) (UnsafeMutableRawPointer, Int32, pid_t, Int32) -> Int32
             return unsafeBitCast(call, to: Host.self)(scope, operation.rawValue, target, value)
         }
