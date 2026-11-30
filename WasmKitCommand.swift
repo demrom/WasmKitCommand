@@ -53,11 +53,15 @@ final class TTYBridge {
         // a-Shell publishes the window size in the session environment.
         let columns = getenv("COLUMNS").flatMap { UInt32(String(cString: $0)) } ?? 80
         let rows = getenv("LINES").flatMap { UInt32(String(cString: $0)) } ?? 24
-        memory.withUnsafeMutableBufferPointer(offset: UInt(pointer), count: 8) {
-            $0.storeBytes(of: columns.littleEndian, as: UInt32.self)
-            $0.storeBytes(of: rows.littleEndian, toByteOffset: 4, as: UInt32.self)
+        do {
+            try memory.withUnsafeMutableBufferPointer(offset: UInt(pointer), count: 8) {
+                $0.storeBytes(of: columns.littleEndian, as: UInt32.self)
+                $0.storeBytes(of: rows.littleEndian, toByteOffset: 4, as: UInt32.self)
+            }
+            return 0
+        } catch {
+            return -21  // EFAULT
         }
-        return 0
     }
 
     private func setRaw(_ enabled: Bool) -> Int32 {
