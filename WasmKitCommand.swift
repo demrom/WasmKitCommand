@@ -4,7 +4,7 @@
 //
 //  Created by Nicolas Holzschuch on 02/07/2026.
 //
-@_spi(WASIPlatform) internal import WasmKit
+@_spi(OnlyForCLI) @_spi(WASIPlatform) internal import WasmKit
 internal import WasmKitWASI
 @_spi(WASIPlatform) internal import WASI
 internal import WAT
@@ -55,11 +55,15 @@ final class TTYBridge {
         // a-Shell publishes the window size in the session environment.
         let columns = getenv("COLUMNS").flatMap { UInt32(String(cString: $0)) } ?? 80
         let rows = getenv("LINES").flatMap { UInt32(String(cString: $0)) } ?? 24
-        memory.withUnsafeMutableBufferPointer(offset: UInt(pointer), count: 8) {
-            $0.storeBytes(of: columns.littleEndian, as: UInt32.self)
-            $0.storeBytes(of: rows.littleEndian, toByteOffset: 4, as: UInt32.self)
+        do {
+            try memory.withUnsafeMutableBufferPointer(offset: UInt(pointer), count: 8) {
+                $0.storeBytes(of: columns.littleEndian, as: UInt32.self)
+                $0.storeBytes(of: rows.littleEndian, toByteOffset: 4, as: UInt32.self)
+            }
+            return 0
+        } catch {
+            return -21  // EFAULT
         }
-        return 0
     }
 
     private func setRaw(_ enabled: Bool) -> Int32 {
@@ -479,8 +483,8 @@ private final class ProcessBridge {
                 try self.check(memory, offset: output, length: 8)
                 return try Self.withoutCancellation {
                     let pair = try self.wasi.createProcessPipe()
-                    self.write(pair.read, to: memory, at: output)
-                    self.write(pair.write, to: memory, at: output + 4)
+                    try self.write(pair.read, to: memory, at: output)
+                    try self.write(pair.write, to: memory, at: output + 4)
                     return 0
                 }
             }
@@ -591,7 +595,7 @@ private final class ProcessBridge {
         guard count <= 4096 else { throw ABIError.tooBig }
         try check(memory, offset: offset, length: count * 8)
         if count == 0 { return [] }
-        let slices = memory.withUnsafeMutableBufferPointer(offset: UInt(offset), count: count * 8) { bytes in
+        let slices = try memory.withUnsafeMutableBufferPointer(offset: UInt(offset), count: count * 8) { bytes in
             (0..<count).map { index in
                 (UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: index * 8, as: UInt32.self)),
                  Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: index * 8 + 4, as: UInt32.self))))
@@ -605,9 +609,9 @@ private final class ProcessBridge {
         }
     }
 
-    private func write(_ value: Int32, to memory: any ProcessGuestMemory, at output: UInt32) {
-        withUnsafeBytes(of: value.littleEndian) { bytes in
-            memory.withUnsafeMutableBufferPointer(offset: UInt(output), count: 4) { $0.copyMemory(from: bytes) }
+    private func write(_ value: Int32, to memory: any ProcessGuestMemory, at output: UInt32) throws {
+        try withUnsafeBytes(of: value.littleEndian) { bytes in
+            try memory.withUnsafeMutableBufferPointer(offset: UInt(output), count: 4) { $0.copyMemory(from: bytes) }
         }
     }
 
@@ -717,7 +721,7 @@ private final class ProcessBridge {
             if error != 0 { return wasiError(error) }
             children.insert(child)
             if let prelude { prelude.admitted = child }
-            else { write(child, to: memory, at: output) }
+            else { try write(child, to: memory, at: output) }
             return 0
         }
     }
@@ -734,7 +738,7 @@ private final class ProcessBridge {
         guard count <= 259 else { throw ABIError.tooBig }
         try check(memory, offset: values[7], length: count * 12)
         var actions: [(UInt32, UInt32, UInt32)] = count == 0 ? [] :
-            memory.withUnsafeMutableBufferPointer(offset: UInt(values[7]), count: count * 12) { bytes in
+            try memory.withUnsafeMutableBufferPointer(offset: UInt(values[7]), count: count * 12) { bytes in
                 (0..<count).map { index in
                     let base = index * 12
                     return (0..<3).map { UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: base + $0 * 4, as: UInt32.self)) }
@@ -782,7 +786,7 @@ private final class ProcessBridge {
         // A transport failure is not a failed launch. Hold the original job
         // across receipt retries, including through cancellation cleanup.
         while true {
-            let result = Self.withoutCancellation {
+            let result = try Self.withoutCancellation {
                 guard let job = pendingRegistered else { return wasiError(ECHILD) }
                 var pid: pid_t = 0
                 let error = job.commit(job.handle, &pid)
@@ -791,7 +795,7 @@ private final class ProcessBridge {
                 guard error == 0, pid > 0 else { return wasiError(error == 0 ? EIO : error) }
                 registered[pid] = job
                 children.insert(pid)
-                write(pid, to: memory, at: output)
+                try write(pid, to: memory, at: output)
                 return 0
             }
             if result != EINPROGRESS { return result }
@@ -841,7 +845,7 @@ private final class ProcessBridge {
                     return wasiError(error)
                 }
                 if result == 0 { continue }
-                if !peek { write(status, to: memory, at: output) }
+                if !peek { try write(status, to: memory, at: output) }
                 return result
             }
             if children.isEmpty { return wasiError(ECHILD) }
@@ -1080,7 +1084,7 @@ private final class ForkRun {
         guard memory.byteCount <= Self.maxMemory else { return -48 }
         guard data != 0, data % 4 == 0, length >= 8, Int(data) + Int(length) <= memory.byteCount,
               try state().first == .i32(0) else { return -28 }
-        memory.withUnsafeMutableBufferPointer(offset: UInt(data), count: 8) { bytes in
+        try memory.withUnsafeMutableBufferPointer(offset: UInt(data), count: 8) { bytes in
             bytes.storeBytes(of: (data + 8).littleEndian, as: UInt32.self)
             bytes.storeBytes(of: (data + length).littleEndian, toByteOffset: 4, as: UInt32.self)
         }
@@ -1239,7 +1243,7 @@ private final class ForkRun {
                   try exports[function: "asyncify_get_state"]?().first == .i32(1),
                   let stop = exports[function: "asyncify_stop_unwind"] else { throw InvalidContinuation.unwind }
             try stop()
-            let valid = memory.withUnsafeBufferPointer(offset: UInt(saved.data), count: 8) { data in
+            let valid = try memory.withUnsafeBufferPointer(offset: UInt(saved.data), count: 8) { data in
                 let cursor = UInt32(littleEndian: data.loadUnaligned(as: UInt32.self))
                 let limit = UInt32(littleEndian: data.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
                 return cursor >= saved.data + 8 && cursor <= limit && limit == saved.data + saved.length
@@ -1286,8 +1290,8 @@ private final class ForkRun {
                 try child.exports[function: "ashell_fork_grow"]?([.i32(pages)])
             }
             guard target.byteCount == memory.byteCount else { return -48 }
-            target.withUnsafeMutableBufferPointer(offset: 0, count: target.byteCount) { destination in
-                memory.withUnsafeBufferPointer(offset: 0, count: memory.byteCount) { source in
+            try target.withUnsafeMutableBufferPointer(offset: 0, count: target.byteCount) { destination in
+                try memory.withUnsafeBufferPointer(offset: 0, count: memory.byteCount) { source in
                     destination.copyMemory(from: source)
                 }
             }
@@ -1413,14 +1417,16 @@ private struct HeldWASIImage {
 }
 
 private struct JSCGuestMemory: ProcessGuestMemory {
+    private struct OutOfBounds: Error {}
+
     let bytes: UnsafeMutableRawBufferPointer
     var byteCount: Int { bytes.count }
 
     func withUnsafeMutableBufferPointer<T>(offset: UInt, count: Int,
-        _ body: (UnsafeMutableRawBufferPointer) throws -> T) rethrows -> T {
-        // Same bounds contract as WasmKit.Memory. Never expose bytes outside
-        // the current guest's linear memory, including on a bad iovec.
-        precondition(count >= 0 && count <= bytes.count && offset <= UInt(bytes.count - count))
+        _ body: (UnsafeMutableRawBufferPointer) throws -> T) throws -> T {
+        // Match the WasmKit guest-memory contract for invalid and empty ranges.
+        if count == 0 { return try body(UnsafeMutableRawBufferPointer(start: nil, count: 0)) }
+        guard count > 0, count <= bytes.count, offset <= UInt(bytes.count - count) else { throw OutOfBounds() }
         let start = Int(offset)
         return try body(UnsafeMutableRawBufferPointer(rebasing: bytes[start..<start + count]))
     }
@@ -1456,10 +1462,9 @@ private final class JSCWASICommand {
         }
         let api = wasi.wasiHostModules(JSCGuestMemory.self)["wasi_snapshot_preview1"]!.functions
         for item in module.imports {
-            guard case .function(let index) = item.descriptor, Int(index) < module.types.count else {
+            guard case .function(let index) = item.descriptor, let actual = module.functionType(at: index) else {
                 throw POSIXError(.ENOEXEC)
             }
-            let actual = module.types[Int(index)]
             let expected: FunctionType?
             switch (item.module, item.name) {
             case ("wasi_snapshot_preview1", _): expected = api[item.name]?.type
@@ -1522,7 +1527,7 @@ private final class JSCWASICommand {
                             let offset = UInt(args[0])
                             guard offset > 0, count >= 8, offset <= UInt(count - 8) else { return -21 }
                             let pair = try wasi.createProcessPipe()
-                            memory.withUnsafeMutableBufferPointer(offset: offset, count: 8) { output in
+                            try memory.withUnsafeMutableBufferPointer(offset: offset, count: 8) { output in
                                 output.storeBytes(of: pair.read.littleEndian, as: Int32.self)
                                 output.storeBytes(of: pair.write.littleEndian, toByteOffset: 4, as: Int32.self)
                             }
