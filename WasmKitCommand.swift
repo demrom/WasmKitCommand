@@ -306,7 +306,7 @@ private final class ProcessBridge {
         self.environment = environment
     }
 
-    static func make(directory: String, environment: [String], needsSpawnDirectory: Bool,
+    static func make(directory: String, environment: [String], needsProcessDirectory: Bool,
                      wasi: (WorkerDescriptorDefaults) throws -> WASIBridgeToHost) throws -> ProcessBridge {
         try withoutCancellation {
             let cleanup = try ThreadCleanup.current()
@@ -315,7 +315,7 @@ private final class ProcessBridge {
                 do {
                     try guest.installInheritedProcessDescriptors(snapshot)
                     try installWorkerWorkingDirectory(in: guest)
-                    if needsSpawnDirectory && !guest.hasProcessWorkingDirectory {
+                    if needsProcessDirectory && !guest.hasProcessWorkingDirectory {
                         let fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
                         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                         defer { _ = close(fd) }
@@ -1720,7 +1720,7 @@ public func ashell_wasm_jsc(argc: CInt, argv: UnsafeMutablePointer<UnsafeMutable
             throw POSIXError(.EINVAL)
         }
         let processes = try ProcessBridge.make(directory: FileManager().currentDirectoryPath, environment: environment,
-                                               needsSpawnDirectory: false) { defaults in
+                                               needsProcessDirectory: false) { defaults in
             guard defaults == .exact else { throw POSIXError(.EINVAL) }
             return try WASIBridgeToHost(args: arguments, environmentEntries: environment,
                                         fileSystemOptions: .hostForCommandThread())
@@ -1795,11 +1795,13 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
             let currentDirectory = FileManager().currentDirectoryPath
             let tty = TTYBridge()
             defer { tty.restore() }
-            let needsSpawnDirectory = indexedSource != nil || module.imports.contains {
-                $0.module == "ashell_v1" && $0.name == "process_spawn_at"
+            // A root guest can import exec without spawn. Both operations
+            // resolve relative images through the same retained cwd.
+            let needsProcessDirectory = indexedSource != nil || module.imports.contains {
+                $0.module == "ashell_v1" && ($0.name == "process_spawn_at" || $0.name == "process_exec_at")
             }
             let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment,
-                                                   needsSpawnDirectory: needsSpawnDirectory) { defaults in
+                                                   needsProcessDirectory: needsProcessDirectory) { defaults in
                 guard (held == nil && indexed == nil) || defaults == .exact else { throw POSIXError(.EINVAL) }
                 var fileSystem = WASIBridgeToHost.FileSystemOptions.hostForCommandThread()
                 if defaults != .exact {
