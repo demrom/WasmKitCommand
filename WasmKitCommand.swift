@@ -705,11 +705,11 @@ private final class ProcessBridge {
 
     func prepareNativeExec(memory: any ProcessGuestMemory, arguments: [UInt32]) throws -> Int32 {
         let flags = arguments[8]
-        guard flags == 5, arguments[7] == 0 else { throw ABIError.unsupported }
+        guard flags == 4 || flags == 5, arguments[7] == 0 else { throw ABIError.unsupported }
         let image = try string(memory, offset: arguments[0], length: Int(arguments[1]))
         let argv = try vector(memory, offset: arguments[2], count: Int(arguments[3]))
         let env = try vector(memory, offset: arguments[4], count: Int(arguments[5]))
-        guard !image.isEmpty, !image.contains("/"), !argv.isEmpty else { throw ABIError.invalid }
+        guard !image.isEmpty, !argv.isEmpty else { throw ABIError.invalid }
         typealias Prepare = @convention(c) (UnsafePointer<CChar>, RegisteredWASIChild.Vector, RegisteredWASIChild.Vector,
             UnsafeRawPointer?, Int, UnsafeRawPointer?, Int, CInt) -> CInt
         return try Self.withoutCancellation {
