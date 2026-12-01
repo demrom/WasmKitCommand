@@ -32,4 +32,4 @@ for input in "$out/dash.c" "$out/dash-imports.c" "$src/ashell-aot-dash.c" "$src/
         -I "$wabt/include" -I "$rt" -I "$src" -I "$out" -F "$frameworks" -c "$input" -o "$object"
     objects+=("$object")
 done
-xcrun --sdk "$sdk" libtool -static -o "$out/libashell-aot-dash.a" "${objects[@]}"
+xcrun --sdk "$sdk" libtool -static -D -o "$out/libashell-aot-dash.a" "${objects[@]}"

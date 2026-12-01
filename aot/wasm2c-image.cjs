@@ -8,7 +8,8 @@ const path = require('node:path');
 function generate(bin, image, symbol) {
     if (!/^[a-z][a-z0-9]*$/.test(symbol)) throw new Error('invalid C image symbol');
     const run = (exe, args) => execFileSync(exe, args, { encoding: 'utf8', maxBuffer: 32 << 20 });
-    const wat = run('wasm-tools', ['print', image]);
+    const wat = run(path.join(bin, 'wasm2wat'), [image]);
+    if (/^\s*\(start\b/m.test(wat)) throw new Error('AOT image must not have a start section');
     if (/^\s+(?:table\.(?:set|grow|fill|copy|init)|elem\.drop|data\.drop)(?:\s|$)/m.test(wat)) {
         throw new Error('AOT image mutates indexed tables or segment state');
     }
@@ -47,7 +48,8 @@ function generate(bin, image, symbol) {
     finishSegment();
     const ends = [0];
     for (const table of tables) ends.push(ends.at(-1) + table.length);
-    if (ends.at(-1) > 65536) throw new Error('AOT tables exceed fork budget');
+    const slots = ends.at(-1);
+    if (slots > 65536) throw new Error('AOT tables exceed fork budget');
     const count = name => Number(new RegExp(`^${name}\\[(\\d+)\\]:$`, 'm').exec(dump)?.[1] ?? 0);
     if (tables.length !== count('Table') || elementCount !== count('Elem')) throw new Error('incomplete AOT table description');
     const digest = createHash('sha256').update(readFileSync(image)).digest();
@@ -57,7 +59,7 @@ function generate(bin, image, symbol) {
         array('uint8_t', 'digest', [...digest]),
         array('uint32_t', 'ends', ends),
         array('uint32_t', 'functions', ends.at(-1) ? tables.flat() : ['UINT32_MAX']),
-        `enum { ${symbol}_data = ${count('Data')}, ${symbol}_elements = ${count('Elem')} };`,
+        `enum { ${symbol}_slots = ${slots}, ${symbol}_data = ${count('Data')}, ${symbol}_elements = ${count('Elem')} };`,
         '',
     ].join('\n');
 }
