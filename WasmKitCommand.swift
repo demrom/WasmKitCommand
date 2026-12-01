@@ -134,7 +134,7 @@ private final class ForkPrelude {
 
 private struct ForkAdmission: Error {}
 private struct ExecReady: Error {}
-private struct NativeExecReady: Error {}
+private struct NativeExecReady: Error { let status: UInt32 }
 
 private protocol ProcessGuestMemory: GuestMemory {
     var byteCount: Int { get }
@@ -205,6 +205,31 @@ private final class RegisteredWASIChild {
         return Self(handle: handle, symbols: symbols)
     }
 
+    static func prepareNativeExec(scope: UnsafeMutableRawPointer, image: String, cwd: CInt, argv: [String], env: [String],
+                                  descriptors: [WASIBridgeToHost.InheritedDescriptor]) throws -> Self {
+        typealias PrepareNative = @convention(c) (UnsafeMutableRawPointer, UnsafePointer<CChar>, Vector, CInt, Vector,
+            UnsafePointer<CInt>, UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt
+        let global = UnsafeMutableRawPointer(bitPattern: -2)
+        let symbols = ["commit", "reap", "peek", "release"].compactMap { dlsym(global, "herdr_host_\($0)_registered_child") }
+        guard symbols.count == 4, let prepare = dlsym(global, "herdr_host_prepare_native_exec") else { throw POSIXError(.ENOTSUP) }
+        let stdio = descriptors.filter { $0.slot < 3 && !$0.closeOnExec }.sorted { $0.slot < $1.slot }
+        guard stdio.count == 3 else { throw POSIXError(.ENOTSUP) }
+        for (slot, entry) in stdio.enumerated() {
+            guard entry.slot == slot, let access = entry.guestAccess else { throw POSIXError(.EBADF) }
+            let flags = fcntl(entry.descriptor, F_GETFL)
+            guard flags >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let mode = flags & O_ACCMODE
+            guard (mode == O_WRONLY || access.contains(.read)), (mode == O_RDONLY || access.contains(.write)),
+                  slot == 0 || mode != O_RDONLY else { throw POSIXError(.EACCES) }
+        }
+        var handle: UnsafeMutableRawPointer?
+        let error = try withEncoded(argv: argv, env: env, descriptors: []) { args, environment, _, _ in
+            unsafeBitCast(prepare, to: PrepareNative.self)(scope, image, args, cwd, environment, stdio.map(\.descriptor), &handle)
+        }
+        guard error == 0, let handle else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+        return Self(handle: handle, symbols: symbols)
+    }
+
     static func withEncoded<Result>(argv: [String], env: [String], descriptors: [WASIBridgeToHost.InheritedDescriptor],
                                     _ use: (Vector, Vector, UnsafeRawBufferPointer, UnsafeRawBufferPointer) -> Result) throws -> Result {
         var records: [CInt] = []
@@ -256,6 +281,7 @@ private enum ProcessControl: Int32 {
 }
 
 private final class ProcessBridge {
+    private(set) var nativeExecStatus: UInt32 = 0
     static let processArity = [
         "process_has_cwd": 0, "process_fork": 2, "process_pipe": 1, "process_wait": 3,
         "process_control": 3, "process_kill": 2, "process_dup": 2, "process_dup2": 2, "process_fd_flags": 2, "process_identity": 1,
@@ -449,7 +475,7 @@ private final class ProcessBridge {
                        Function(store: store, parameters: Array(repeating: .i32, count: 10), results: [.i32]) { caller, args in
             if prelude == nil && args[8].i32 & 4 != 0 {
                 let values = self.call(caller: caller) { try self.prepareNativeExec(memory: $0, arguments: args.map(\.i32)) }
-                if values[0].i32 == 0 { throw NativeExecReady() }
+                if values[0].i32 == 0 { throw NativeExecReady(status: self.nativeExecStatus) }
                 return values
             }
             let values = self.call(caller: caller) { try self.spawn(memory: $0, arguments: args.map(\.i32), prelude: prelude) }
@@ -686,16 +712,33 @@ private final class ProcessBridge {
         guard !image.isEmpty, !image.contains("/"), !argv.isEmpty else { throw ABIError.invalid }
         typealias Prepare = @convention(c) (UnsafePointer<CChar>, RegisteredWASIChild.Vector, RegisteredWASIChild.Vector,
             UnsafeRawPointer?, Int, UnsafeRawPointer?, Int, CInt) -> CInt
-        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_prepare_native_exec") else {
-            throw ABIError.unsupported
-        }
         return try Self.withoutCancellation {
             try wasi.withProcessDescriptorSnapshot { descriptors, cwd in
-                let status = try RegisteredWASIChild.withEncoded(argv: argv, env: env, descriptors: descriptors) { args, env, records, metadata in
-                    unsafeBitCast(symbol, to: Prepare.self)(image, args, env, records.baseAddress, descriptors.count,
-                                                           metadata.baseAddress, metadata.count, cwd)
+                if let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_prepare_native_exec") {
+                    let status = try RegisteredWASIChild.withEncoded(argv: argv, env: env, descriptors: descriptors) { args, env, records, metadata in
+                        unsafeBitCast(symbol, to: Prepare.self)(image, args, env, records.baseAddress, descriptors.count,
+                                                               metadata.baseAddress, metadata.count, cwd)
+                    }
+                    return status == 0 ? 0 : wasiError(status)
                 }
-                return status == 0 ? 0 : wasiError(status)
+                guard let scope = openHostScope() else { throw ABIError.unsupported }
+                let job = try RegisteredWASIChild.prepareNativeExec(scope: scope, image: image, cwd: cwd,
+                    argv: argv, env: env, descriptors: descriptors)
+                var pid: CInt = 0
+                var error: CInt
+                repeat {
+                    error = job.commit(job.handle, &pid)
+                    if error == EINPROGRESS { usleep(20_000) }
+                } while error == EINPROGRESS
+                if error != 0 { return wasiError(error) }
+                var status: CInt = 0
+                var result: CInt
+                repeat {
+                    result = job.reap(job.handle, &status)
+                    if result == 0 { usleep(10_000) }
+                } while result == 0
+                nativeExecStatus = result == 1 ? UInt32(status & 0x7f == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)) : 125
+                return 0
             }
         }
     }
@@ -1374,7 +1417,7 @@ private final class ForkRun {
             let restore = pending
             pending = nil
             do { return try image.run.enter(image, processes: processes, tty: tty, continuation: restore) }
-            catch is NativeExecReady { return 0 }
+            catch let exec as NativeExecReady { return exec.status }
             catch is ExecReady {
                 guard let next = image.run.prepared else { throw ExecReady() }
                 image.run.prepared = nil
@@ -1823,7 +1866,7 @@ private final class JSCWASICommand {
                         switch name {
                         case "ashell_v1.process_spawn" where args[8] & 4 != 0:
                             let error = try processes.prepareNativeExec(memory: memory, arguments: args)
-                            if error == 0 { result.exitCode = 0 }
+                            if error == 0 { result.exitCode = processes.nativeExecStatus }
                             return error == 0 ? Int32.min : error
                         case "ashell_v1.process_exec_at":
                             _ = try processes.prepareExec(memory: memory, arguments: args) { bytes, next in
