@@ -30,3 +30,9 @@ On macOS, use Swift 6.3 or newer and `wasm-tools` to check the normal command wi
 ```sh
 bash tests/worker-descriptors.sh "$(mktemp -d)"
 ```
+
+## wasm2c host imports (probe)
+
+With WABT 1.0.42, run `node aot/wasm2c-imports.cjs GENERATED_HEADER > imports.c`. The generated definitions use the C interface in `aot/ashell-aot-host.h`; rerun the generator whenever the module changes. Only integer calls in `ashell_v1` and `wasi_snapshot_preview1`, and the non-returning Preview 1 `proc_exit`, are supported. The build must treat a nonzero generator status as failure and must not compile its output. The artifact is build-time C, not a dynamic loading path.
+
+Run `bash tests/aot-imports.sh /absolute/path/to/wabt-1.0.42` for a hosted check of mixed integer widths, no-argument calls, exit status and unknown-module rejection. This probe qualifies the C import boundary only; it does not run the Swift process bridge or an ExtensionKit child.
