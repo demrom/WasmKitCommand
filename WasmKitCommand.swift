@@ -953,22 +953,20 @@ private final class ProcessBridge {
         return result < 0 ? wasiError(-result) : result
     }
 
-    func forkFromHost(image: [UInt8], checkpoint: [UInt8], argv: [String]) -> Int32 {
+    func forkFromHost(image: [UInt8], snapshot: CInt, argv: [String]) -> Int32 {
         do {
             return try Self.withoutCancellation {
                 guard let scope = openHostScope() else { throw POSIXError(.ENOTSUP) }
                 return try Self.withTemporaryBytes(image) { executable in
-                    try Self.withTemporaryBytes(checkpoint) { snapshot in
-                        try wasi.withProcessDescriptorSnapshot { entries, cwd in
-                            let child = try RegisteredWASIChild.prepare(executable: executable, cwd: cwd,
-                                argv: argv, env: environment, descriptors: entries, fork: (scope, snapshot))
-                            var pid: pid_t = 0
-                            let error = child.commit(child.handle, &pid)
-                            guard error == 0, pid > 0 else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
-                            registered[pid] = child
-                            children.insert(pid)
-                            return pid
-                        }
+                    try wasi.withProcessDescriptorSnapshot { entries, cwd in
+                        let child = try RegisteredWASIChild.prepare(executable: executable, cwd: cwd,
+                            argv: argv, env: environment, descriptors: entries, fork: (scope, snapshot))
+                        var pid: pid_t = 0
+                        let error = child.commit(child.handle, &pid)
+                        guard error == 0, pid > 0 else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+                        registered[pid] = child
+                        children.insert(pid)
+                        return pid
                     }
                 }
             }
@@ -1266,15 +1264,12 @@ private final class ForkRun {
     private func cloneIndexed(_ instance: Instance, saved: Capture, source: IndexedSource, processes: ProcessBridge) -> Int32 {
         let digest = Array(SHA256.hash(data: Data(source.bytes)))
         do {
-            let snapshot = try instance.captureIndexedForkStore(imageSHA256: digest)
-            try snapshot.validateAsyncifyRewind(data: saved.data, length: saved.length, stackPointer: saved.stack.i32)
-            var checkpoint = Array("ASW1".utf8)
-            for word in [saved.data, saved.length, saved.stack.i32] {
-                var bits = word.littleEndian
-                withUnsafeBytes(of: &bits) { checkpoint.append(contentsOf: $0) }
+            return try instance.withIndexedForkStoreMemory(imageSHA256: digest) { metadata, memory in
+                try IndexedWASIFork.withPrivateCheckpoint(metadata: metadata, memory: memory,
+                    data: saved.data, length: saved.length, stack: saved.stack.i32) { descriptor in
+                    processes.forkFromHost(image: source.bytes, snapshot: descriptor, argv: source.arguments)
+                }
             }
-            checkpoint += snapshot.encode()
-            return processes.forkFromHost(image: source.bytes, checkpoint: checkpoint, argv: source.arguments)
         } catch { return Self.unsupported }
     }
 
@@ -1317,12 +1312,84 @@ private final class IndexedWASIFork {
     let length: UInt32
     let stack: UInt32
 
+    static func withPrivateCheckpoint<Result>(metadata: [UInt8], memory: UnsafeRawBufferPointer,
+        data: UInt32, length: UInt32, stack: UInt32, _ body: (CInt) throws -> Result) throws -> Result {
+        let page = Int(getpagesize())
+        let offset = (24 + metadata.count + page - 1) / page * page
+        var frame = Array("ASW2".utf8)
+        for word in [data, length, stack, UInt32(metadata.count), UInt32(offset)] {
+            var bits = word.littleEndian
+            withUnsafeBytes(of: &bits) { frame.append(contentsOf: $0) }
+        }
+        frame += metadata
+        var path = Array((NSTemporaryDirectory() + "/ashell-fork.XXXXXXXX").utf8CString)
+        var writer = mkstemp(&path)
+        guard writer >= 0 else { throw ioError() }
+        defer { if writer >= 0 { _ = close(writer) } }
+        let reader = open(&path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        let openError = errno
+        let unlinked = unlink(&path)
+        let unlinkError = errno
+        guard reader >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: openError) ?? .EIO) }
+        defer { _ = close(reader) }
+        guard unlinked == 0 else { throw POSIXError(POSIXErrorCode(rawValue: unlinkError) ?? .EIO) }
+        var from = stat(), to = stat()
+        guard fstat(writer, &from) == 0, fstat(reader, &to) == 0 else { throw ioError() }
+        guard from.st_dev == to.st_dev, from.st_ino == to.st_ino else { throw POSIXError(.EIO) }
+        guard fcntl(writer, F_SETFD, FD_CLOEXEC) == 0,
+              ftruncate(writer, off_t(offset + memory.count)) == 0 else { throw ioError() }
+        try frame.withUnsafeBytes { buffer in
+            var written = 0
+            while written < buffer.count {
+                let n = pwrite(writer, buffer.baseAddress!.advanced(by: written), buffer.count - written, off_t(written))
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { throw ioError() }
+                written += n
+            }
+        }
+        if let bytes = memory.baseAddress, memory.count > 0 {
+            guard let map = mmap(nil, memory.count, PROT_READ | PROT_WRITE, MAP_SHARED, writer, off_t(offset)),
+                  map != MAP_FAILED else { throw ioError() }
+            map.copyMemory(from: bytes, byteCount: memory.count)
+            guard munmap(map, memory.count) == 0 else { throw ioError() }
+        }
+        let closing = writer
+        writer = -1
+        guard close(closing) == 0 else { throw ioError() }
+        return try body(reader)
+    }
+
+    private static func ioError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
     init(image: CInt, continuation: CInt, engine: Engine) throws {
         self.engine = engine
         bytes = try HeldWASIImage.readBytes(image)
         digest = Array(SHA256.hash(data: Data(bytes)))
         module = try parseWasm(bytes: bytes)
         // An engine tag and three rewind words precede the shared ASFK store.
+        let tag = try HeldWASIImage.readRange(continuation, offset: 0, count: 4)
+        if engine == .wasmKit, tag.elementsEqual("ASW2".utf8) {
+            let header = try HeldWASIImage.readRange(continuation, offset: 4, count: 20)
+            let words = header.withUnsafeBytes { buffer in
+                (0..<5).map { UInt32(littleEndian: buffer.loadUnaligned(fromByteOffset: $0 * 4, as: UInt32.self)) }
+            }
+            data = words[0]
+            length = words[1]
+            stack = words[2]
+            let metadataSize = Int(words[3]), offset = Int(words[4]), page = Int(getpagesize())
+            var info = stat()
+            guard metadataSize >= 60, metadataSize <= 60 + 19 * 64 * 1024,
+                  offset == (24 + metadataSize + page - 1) / page * page,
+                  fstat(continuation, &info) == 0, info.st_size >= offset, info.st_size <= offset + 32 * 1024 * 1024
+            else { throw POSIXError(.ENOEXEC) }
+            let metadata = try HeldWASIImage.readRange(continuation, offset: 24, count: metadataSize)
+            snapshot = try ForkStoreSnapshot.decodePrivateFile(metadata, imageSHA256: digest, descriptor: continuation,
+                offset: offset, count: Int(info.st_size) - offset)
+            try snapshot.validateAsyncifyRewind(data: data, length: length, stackPointer: stack)
+            return
+        }
         let envelope = try HeldWASIImage.readBytes(continuation, limit: 16 + ForkStoreSnapshot.maximumWireSize)
         guard envelope.count >= 16, envelope.prefix(4).elementsEqual(engine.rawValue.utf8) else { throw POSIXError(.ENOEXEC) }
         func frame(_ offset: Int) -> UInt32 {
@@ -1401,11 +1468,15 @@ private struct HeldWASIImage {
         guard fstat(fd, &image) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard (image.st_mode & S_IFMT) == S_IFREG, image.st_size > 0 else { throw POSIXError(.ENOEXEC) }
         guard image.st_size <= limit else { throw POSIXError(.EFBIG) }
-        var bytes = [UInt8](repeating: 0, count: Int(image.st_size))
+        return try readRange(fd, offset: 0, count: Int(image.st_size))
+    }
+
+    fileprivate static func readRange(_ fd: CInt, offset start: Int, count: Int) throws -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: count)
         try bytes.withUnsafeMutableBytes { buffer in
             var offset = 0
             while offset < buffer.count {
-                let count = pread(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset, off_t(offset))
+                let count = pread(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset, off_t(start + offset))
                 if count < 0 && errno == EINTR { continue }
                 guard count >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 guard count > 0 else { throw POSIXError(.ENOEXEC) }
