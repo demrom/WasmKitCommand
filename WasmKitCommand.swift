@@ -251,7 +251,7 @@ private final class RegisteredWASIChild {
 
 private enum ProcessControl: Int32 {
     case getPID, getParentPID, getGroup, setGroup, getSession, setSession, signal
-    case umask, getPriority, setPriority, ignoreHup, spawnSignalState
+    case umask, getPriority, setPriority, ignoreHup, spawnSignalState, signalPoll
     case getForegroundGroup = 13, setForegroundGroup, waitJobEvent
 }
 
@@ -579,6 +579,7 @@ private final class ProcessBridge {
     func commitExec() {
         Self.withoutCancellation {
             guard let preparedImage else { preconditionFailure("exec commit requires a prepared image") }
+            _ = brokerControl(.signalPoll, target: 0, value: 0)
             let old = wasi
             wasi = preparedImage.wasi
             environment = preparedImage.environment
@@ -988,7 +989,8 @@ private final class ProcessBridge {
                 typealias Worker = @convention(c) (Int32, pid_t, Int32) -> Int32
                 return unsafeBitCast(call, to: Worker.self)(operation.rawValue, target, value)
             }
-            guard let call = dlsym(global, "herdr_host_process_control"), let scope = openHostScope() else { return -ENOTSUP }
+            guard operation != .signalPoll, let call = dlsym(global, "herdr_host_process_control"),
+                  let scope = openHostScope() else { return -ENOTSUP }
             typealias Host = @convention(c) (UnsafeMutableRawPointer, Int32, pid_t, Int32) -> Int32
             return unsafeBitCast(call, to: Host.self)(scope, operation.rawValue, target, value)
         }
@@ -2087,8 +2089,10 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
             let currentDirectory = FileManager().currentDirectoryPath
             let tty = TTYBridge()
             defer { tty.restore() }
+            // Even a guest without spawn imports needs a retained cwd to
+            // resolve a relative replacement image.
             let needsSpawnDirectory = indexedSource != nil || module.imports.contains {
-                $0.module == "ashell_v1" && $0.name == "process_spawn_at"
+                $0.module == "ashell_v1" && ($0.name == "process_spawn_at" || $0.name == "process_exec_at")
             }
             let processes = try ProcessBridge.make(directory: currentDirectory, environment: environment,
                                                    needsSpawnDirectory: needsSpawnDirectory) { defaults in
