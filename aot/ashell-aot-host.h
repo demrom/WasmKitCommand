@@ -21,7 +21,8 @@ struct w2c_wasi__snapshot__preview1 { struct ashell_aot_host *host; };
 int ashell_aot_host_prepare(int image, int checkpoint, const uint8_t digest[32], void **state);
 void ashell_aot_host_release(void *state);
 
-// Borrow the worker grant and prepared state for one synchronous native entry.
+// Borrow the exact worker grant and prepared state for one synchronous native entry.
+// NULL records and labels with zero count mean every guest slot starts closed.
 // The callback must contain any native traps; it must return across Swift frames.
 typedef int (*ashell_aot_entry)(void *host, void *context);
 int ashell_aot_host_run(int argc, char **argv, const char *const *env, void *state,

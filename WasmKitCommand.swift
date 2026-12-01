@@ -439,7 +439,8 @@ private func aotErrno(_ error: CInt) -> WASIAbi.Errno {
     case EACCES: return .EACCES
     case EAGAIN: return .EAGAIN
     case EBADF: return .EBADF
-    case ECHILD, ESRCH: return .ECHILD
+    case ECHILD: return .ECHILD
+    case ESRCH: return .ESRCH
     case EFAULT: return .EFAULT
     case EINTR: return .EINTR
     case EINVAL: return .EINVAL
@@ -491,11 +492,19 @@ private func withAOTCStringVector<T>(_ strings: [String],
 }
 
 private func withHeldAOTBytes<T>(_ bytes: UnsafeRawBufferPointer, _ body: (CInt) throws -> T) throws -> T {
-    var path = Array((NSTemporaryDirectory() + "/ashell-aot.XXXXXX").utf8CString)
-    let fd = mkstemp(&path)
+    var template = Array((NSTemporaryDirectory() + "/ashell-aot.XXXXXX").utf8CString)
+    guard mkdtemp(&template) != nil else { throw aotErrno(errno) }
+    let directory = String(cString: template)
+    defer { _ = rmdir(directory) }
+    let path = directory + "/held"
+    let fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
     guard fd >= 0 else { throw aotErrno(errno) }
     defer { _ = close(fd) }
-    guard unlink(&path) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw aotErrno(errno) }
+    if unlink(path) != 0 {
+        let error = aotErrno(errno)
+        _ = unlink(path)
+        throw error
+    }
     var offset = 0
     while offset < bytes.count {
         let written = pwrite(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset, off_t(offset))
@@ -511,14 +520,16 @@ private final class AOTHost {
     let fork: IndexedWasmKitFork?
     let arguments: [String]
     let environment: [String]
+    let hasCwd: Bool
     let preview1: [String: WASIHostFunction<AOTMemory>]
     var children: [CInt: AOTWorkerChild] = [:]
 
-    init(wasi: WASIBridgeToHost, fork: IndexedWasmKitFork?, arguments: [String], environment: [String]) {
+    init(wasi: WASIBridgeToHost, fork: IndexedWasmKitFork?, arguments: [String], environment: [String], hasCwd: Bool) {
         self.wasi = wasi
         self.fork = fork
         self.arguments = arguments
         self.environment = environment
+        self.hasCwd = hasCwd
         preview1 = wasi.wasiHostModules(AOTMemory.self)["wasi_snapshot_preview1"]?.functions ?? [:]
     }
 
@@ -570,6 +581,8 @@ private final class AOTHost {
                                 }
                                 let child = AOTWorkerChild(handle: handle, reap: unsafeBitCast(reap, to: AOTWorkerChild.Reap.self),
                                     release: unsafeBitCast(release, to: AOTWorkerChild.Release.self))
+                                // The app publishes a positive, reserved PID only after commit.
+                                // A retained receipt keeps that ID live until it is reaped or released.
                                 guard pid > 0, children[pid] == nil else { throw WASIAbi.Errno.EIO }
                                 children[pid] = child
                                 return pid
@@ -598,6 +611,10 @@ private final class AOTHost {
                     let result = child.reap(child.handle, &status)
                     if result < 0 {
                         children.removeValue(forKey: pid)
+                        if result == -ESRCH || result == -ECHILD {
+                            if selector == -1 { continue }
+                            throw WASIAbi.Errno.ECHILD
+                        }
                         throw aotErrno(-result)
                     }
                     if result == 1 { child.waitStatus = status }
@@ -609,6 +626,7 @@ private final class AOTHost {
                 }
                 return pid
             }
+            guard !children.isEmpty else { throw WASIAbi.Errno.ECHILD }
             if flags != 0 { return 0 }
             usleep(20_000)
         }
@@ -640,7 +658,7 @@ private final class AOTHost {
             try write([getuid(), geteuid(), getgid(), getegid()], at: args[0], in: memory)
             return 0
         case ("process_wait", 3): return try wait(CInt(bitPattern: args[0]), args[1], args[2], in: memory)
-        case ("process_has_cwd", 0): return 0
+        case ("process_has_cwd", 0): return hasCwd ? 1 : 0
         case ("process_control", 3):
             typealias Control = @convention(c) (CInt, CInt, CInt) -> CInt
             guard let control = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ashell_worker_process_control") else {
@@ -664,20 +682,25 @@ public func ashell_aot_host_run(_ argc: CInt, _ argv: UnsafeMutablePointer<Unsaf
     guard (1...256).contains(argc), let arguments = convertCArguments(argc: argc, argv: argv) else { return 126 }
     do {
         let fork = state.map { Unmanaged<IndexedWasmKitFork>.fromOpaque($0).takeUnretainedValue() }
-        let exact = try (fork != nil || records != nil || labels != nil || count != 0 || cwd != -1)
-            ? decodeExactGrant(records, labels, count, cwd) : nil
+        // NULL records with zero count are an empty exact grant, even for a fresh root.
+        let exact = try decodeExactGrant(records, labels, count, cwd)
         var environment: [String: String] = [:]
+        var environmentEntries: [String] = []
         if let envp {
             var index = 0
             while let item = envp[index] {
-                guard index < 256, let pair = String(validatingUTF8: item)?.split(separator: "=", maxSplits: 1,
-                    omittingEmptySubsequences: false), pair.count == 2, !pair[0].isEmpty else { return 126 }
-                environment[String(pair[0])] = String(pair[1])
+                guard index < 256, let entry = String(validatingUTF8: item) else { return 126 }
+                let pair = entry.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard pair.count == 2, !pair[0].isEmpty else { return 126 }
+                let key = String(pair[0])
+                guard environment[key] == nil else { return 126 }
+                environment[key] = String(pair[1])
+                environmentEntries.append(entry)
                 index += 1
             }
         }
         return try WorkerDescriptors.run(arguments: arguments, environment: environment, exact: exact) { wasi, _ in
-            let host = AOTHost(wasi: wasi, fork: fork, arguments: arguments, environment: environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" })
+            let host = AOTHost(wasi: wasi, fork: fork, arguments: arguments, environment: environmentEntries, hasCwd: cwd >= 0)
             return withExtendedLifetime(host) { entry(Unmanaged.passUnretained(host).toOpaque(), context) }
         }
     } catch { return 126 }
@@ -691,7 +714,8 @@ public func ashell_aot_host_call(_ context: UnsafeMutableRawPointer, _ base: Uns
     func error(_ code: WASIAbi.Errno) -> UInt32 {
         process ? 0 &- UInt32(code.rawValue) : UInt32(code.rawValue)
     }
-    guard (0...32 * 1024 * 1024).contains(count), count == 0 || base != nil,
+    // The fork store has a smaller wire limit; ordinary imports support all wasm32 memory.
+    guard (0...(Int(UInt32.max) + 1)).contains(count), count == 0 || base != nil,
           arity <= 10, arity == 0 || arguments != nil else { return error(.EINVAL) }
     let memory = AOTMemory(bytes: .init(start: base, count: count))
     let args = UnsafeBufferPointer(start: arguments, count: Int(arity))

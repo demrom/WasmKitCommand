@@ -94,6 +94,7 @@ static int32_t submit(void *context, const uint8_t *bytes, size_t size) {
     *w2c_sjlj_0x5F_ashell_fork_v1_g0(&child.image) = u32le(bytes + 77);
     *w2c_sjlj_0x5F_ashell_fork_v1_g1(&child.image) = u32le(bytes + 82);
     *w2c_sjlj_0x5F_ashell_fork_v1_g2(&child.image) = u32le(bytes + 87);
+    *w2c_sjlj_0x5F_stack_pointer(&child.image) = u32le(bytes + 12);
     child.driver.data = u32le(bytes + 4);
     child.driver.length = u32le(bytes + 8);
     rewind_image(&child.image, child.driver.data);
