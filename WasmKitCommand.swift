@@ -2145,7 +2145,7 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
                 guard (held == nil && indexed == nil) || defaults == .exact else { throw POSIXError(.EINVAL) }
                 var fileSystem = WASIBridgeToHost.FileSystemOptions.hostForCommandThread()
                 if defaults != .exact {
-                    fileSystem = fileSystem.withStdio(stdin: fileno(thread_stdin), stdout: fileno(thread_stdout), stderr: fileno(thread_stderr))
+                    fileSystem = fileSystem.withCommandStdio(stdin: fileno(thread_stdin), stdout: fileno(thread_stdout), stderr: fileno(thread_stderr))
                 }
                 if defaults == .legacy {
                     fileSystem = fileSystem.withPreopens([.init(guestPath: "/", hostPath: "/")])
