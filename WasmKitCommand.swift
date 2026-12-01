@@ -345,6 +345,16 @@ public func wasmkitWithExactProcessGrant(
     }
 }
 
+private func linkExactProcessRestrictions(to imports: inout Imports, store: Store) {
+    // The descriptor table confines WASI paths, not a-Shell's legacy host imports.
+    for (name, arity) in [("ashell_getcwd", 3), ("ashell_chdir", 2), ("ashell_system", 2)] {
+        imports.define(module: "wasi_snapshot_preview1", name: name,
+            Function(store: store, parameters: .init(repeating: .i32, count: arity), results: [.i32]) { _, _ in
+                [.i32(UInt32(WASIAbi.Errno.ENOTSUP.rawValue))]
+            })
+    }
+}
+
 private func runWasmKit(
     argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?, image: CInt?,
     exact: WorkerDescriptors.ExactGrant? = nil
@@ -401,6 +411,7 @@ private func runWasmKit(
                 // Instantiate a parsed module importing WASI
                 var imports = Imports()
                 wasi.link(to: &imports, store: store)
+                if exact != nil { linkExactProcessRestrictions(to: &imports, store: store) }
                 tty.link(to: &imports, store: store, allowHostTTY: allowTTY)
                 let instance = try module.instantiate(store: store, imports: imports)
                 return try wasi.start(instance)
