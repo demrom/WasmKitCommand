@@ -4,6 +4,7 @@
 #include "dash.h"
 #include "image.h"
 #include "image-bytes.h"
+#include "wasm-rt-exceptions.h"
 #include "wasm-rt-impl.h"
 #include <errno.h>
 #include <pthread.h>
