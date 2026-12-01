@@ -121,8 +121,10 @@ private final class WorkerDescriptors {
         case legacy, streams, exact
     }
 
+    typealias ExactGrant = (entries: [WASIBridgeToHost.InheritedDescriptor], cwd: CInt)
+
     static func run<Result>(
-        arguments: [String], environment: [String: String],
+        arguments: [String], environment: [String: String], exact: ExactGrant? = nil,
         _ body: (WASIBridgeToHost, Bool) throws -> Result
     ) throws -> Result {
         func make(_ defaults: Defaults) throws -> WASIBridgeToHost {
@@ -138,15 +140,24 @@ private final class WorkerDescriptors {
         }
 
         let image = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
-        guard let capabilities = dlsym(image, "herdr_worker_take_process_capabilities") else {
+        let capabilities = exact == nil ? dlsym(image, "herdr_worker_take_process_capabilities") : nil
+        if exact == nil && capabilities == nil {
             return try make(.legacy).runAndClose { try body($0, true) }
         }
         let (bridge, cleanup, defaults) = try withoutCancellation {
             let cleanup = try cleanupForCurrentThread()
-            return try take(capabilities) { entries, defaults in
+            func install(_ entries: [WASIBridgeToHost.InheritedDescriptor], _ defaults: Defaults) throws
+                -> (WASIBridgeToHost, WorkerDescriptors, Defaults)
+            {
                 let bridge = try make(defaults)
                 do {
-                    if defaults == .exact {
+                    if let exact {
+                        if exact.cwd == -1 {
+                            try bridge.installExactProcessDescriptors(entries)
+                        } else {
+                            try bridge.installExactProcessDescriptors(entries, workingDirectory: exact.cwd)
+                        }
+                    } else if defaults == .exact {
                         try installExact(entries, in: bridge, image: image)
                     } else {
                         try bridge.installInheritedProcessDescriptors(entries, confinePaths: defaults == .streams)
@@ -158,6 +169,9 @@ private final class WorkerDescriptors {
                 cleanup.bridges.append(bridge)
                 return (bridge, cleanup, defaults)
             }
+            if let exact { return try install(exact.entries, .exact) }
+            guard let capabilities else { throw POSIXError(.EINVAL) }
+            return try take(capabilities, install)
         }
         defer { _ = cleanup.bridges.popLast() }
         return try bridge.runAndClose { try body($0, defaults != .exact) }
@@ -260,8 +274,81 @@ private final class WorkerDescriptors {
     }
 }
 
+private func parseProcessImage(_ descriptor: CInt) throws -> Module {
+    var attributes = stat()
+    guard fstat(descriptor, &attributes) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    guard attributes.st_mode & S_IFMT == S_IFREG, attributes.st_size > 0 else { throw POSIXError(.ENOEXEC) }
+    guard attributes.st_size <= 64 * 1024 * 1024 else { throw POSIXError(.EFBIG) }
+    var bytes = [UInt8](repeating: 0, count: Int(attributes.st_size))
+    try bytes.withUnsafeMutableBytes { buffer in
+        var offset = 0
+        while offset < buffer.count {
+            let count = pread(descriptor, buffer.baseAddress!.advanced(by: offset), buffer.count - offset, off_t(offset))
+            if count < 0 && errno == EINTR { continue }
+            guard count >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            guard count > 0 else { throw POSIXError(.ENOEXEC) }
+            offset += count
+        }
+    }
+    return try parseWasm(bytes: bytes)
+}
+
 @_cdecl("wasmkit")
 public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?) -> Int32 {
+    runWasmKit(argc: argc, argv: argv, image: nil)
+}
+
+// Borrow the registered worker's image until this call returns. argv[1] names
+// the command for the guest, but is never opened by this entry point.
+@_cdecl("wasmkit_with_process_image")
+public func wasmkitWithProcessImage(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?, image: CInt) -> Int32 {
+    runWasmKit(argc: argc, argv: argv, image: image)
+}
+
+// Borrow the held image, descriptor records, UTF-8 labels and cwd until return.
+// This entry installs only the supplied grant, with no ambient worker capability lookup.
+@_cdecl("wasmkit_with_exact_process_grant")
+public func wasmkitWithExactProcessGrant(
+    argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?, image: CInt,
+    records: UnsafePointer<CInt>?, labels: UnsafePointer<UnsafePointer<CChar>?>?, count: Int, cwd: CInt
+) -> Int32 {
+    do {
+        guard image >= 0, cwd >= -1, (0...256).contains(count), count == 0 || (records != nil && labels != nil) else {
+            throw POSIXError(.EINVAL)
+        }
+        var remaining = 128 * 1024
+        let entries = try (0..<count).map { index -> WASIBridgeToHost.InheritedDescriptor in
+            let base = index * 3
+            let flags = records![base + 2]
+            let directory = flags & 0x100 != 0
+            let explicitAccess = flags & 0x200 != 0
+            let accessBits = flags & 0xC00
+            guard let slot = UInt32(exactly: records![base + 1]), flags & ~(FD_CLOEXEC | 0xF00) == 0,
+                  explicitAccess || accessBits == 0, !directory || !explicitAccess else { throw POSIXError(.EINVAL) }
+            var label: String?
+            if let pointer = labels![index] {
+                guard directory else { throw POSIXError(.EINVAL) }
+                let length = strnlen(pointer, remaining)
+                guard length < remaining else { throw POSIXError(.E2BIG) }
+                guard length > 0, let name = String(validatingUTF8: pointer) else { throw POSIXError(.EILSEQ) }
+                remaining -= length + 1
+                label = name
+            }
+            let kind: WASIBridgeToHost.InheritedDescriptor.Kind = directory ? .directory(preopen: label) : .file
+            return .init(descriptor: records![base], slot: slot, closeOnExec: flags & FD_CLOEXEC != 0,
+                         kind: kind, guestAccess: explicitAccess ? FileAccessMode(rawValue: UInt32(accessBits >> 10)) : nil)
+        }
+        return runWasmKit(argc: argc, argv: argv, image: image, exact: (entries, cwd))
+    } catch {
+        fputs("wasmkit: invalid exact process grant: \(error)\n", thread_stderr)
+        return 126
+    }
+}
+
+private func runWasmKit(
+    argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?, image: CInt?,
+    exact: WorkerDescriptors.ExactGrant? = nil
+) -> Int32 {
     guard let args = convertCArguments(argc: argc, argv: argv) else {
         fputs("Usage: wasmkit file.wasm\nExecutes webAssembly file.\n", thread_stdout)
         return 0
@@ -272,14 +359,18 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
     }
     
     do {
-        // Parse a WASI-compliant WebAssembly module from a file.
-        let module = try parseWasm(filePath: String(args[1]))
+        let module: Module
+        if let image {
+            module = try parseProcessImage(image)
+        } else {
+            module = try parseWasm(filePath: String(args[1]))
+        }
         
         do {
             // Create a WASI instance forwarding to the host environment.
             var arguments = args
             arguments.removeFirst()
-            if (arguments[0].hasSuffix(".wasm3")) {
+            if exact == nil && arguments[0].hasSuffix(".wasm3") {
                 arguments[0].removeLast(".wasm3".count)
             }
             var environment : [String : String] = [:]
@@ -303,7 +394,7 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
             }
             let tty = TTYBridge()
             defer { tty.restore() }
-            let exitCode = try WorkerDescriptors.run(arguments: arguments, environment: environment) { wasi, allowTTY in
+            let exitCode = try WorkerDescriptors.run(arguments: arguments, environment: environment, exact: exact) { wasi, allowTTY in
                 // Create engine and store
                 let engine = Engine()
                 let store = Store(engine: engine)
@@ -326,7 +417,11 @@ public func wasmkit(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer
         }
     }
     catch {
-        fputs("wasmkit: unable to load and parse file \(args[1]): \(error)\n", thread_stderr)
+        if image != nil {
+            fputs("wasmkit: unable to load and parse held image for \(args[1]): \(error)\n", thread_stderr)
+        } else {
+            fputs("wasmkit: unable to load and parse file \(args[1]): \(error)\n", thread_stderr)
+        }
         return -1
     }
 }

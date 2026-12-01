@@ -42,3 +42,12 @@ wasm-tools parse "$here/worker-streams-only.wat" -o "$out/streams-only.wasm"
     TEST_WORKER_GRANT=streams "$out/host-build/debug/Runner" "$out/streams-only.wasm" < /dev/null
     test ! -e ambient
 )
+# Exact export must use the borrowed image and capability table, not argv or TLS.
+mkdir "$out/explicit" "$out/explicit/cwd" "$out/explicit/replacement"
+printf 'AB' >"$out/explicit/input"
+printf 'C' >"$out/explicit/cwd/marker"
+printf 'X' >"$out/explicit/replacement/marker"
+(
+    cd "$out/explicit"
+    TEST_EXPLICIT_WORKER_GRANT=1 "$out/host-build/debug/Runner" "$out/guest.wasm"
+)
