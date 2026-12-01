@@ -304,12 +304,14 @@ private final class IndexedWasmKitFork {
     let length: UInt32
     let stack: UInt32
 
-    init(image: CInt, continuation: CInt) throws {
+    init(image: CInt, continuation: CInt, aotDigest: UnsafeBufferPointer<UInt8>? = nil) throws {
         let bytes = try readHeldProcessFile(image)
         digest = Array(SHA256.hash(data: bytes))
+        if let aotDigest, !digest.elementsEqual(aotDigest) { throw POSIXError(.ENOEXEC) }
         module = try parseWasm(bytes: bytes)
         let envelope = try readHeldProcessFile(continuation, limit: 16 + ForkStoreSnapshot.maximumWireSize)
-        guard envelope.count >= 16, envelope.prefix(4).elementsEqual("ASW1".utf8) else { throw POSIXError(.ENOEXEC) }
+        let magic = aotDigest == nil ? "ASW1" : "ASA1"
+        guard envelope.count >= 16, envelope.prefix(4).elementsEqual(magic.utf8) else { throw POSIXError(.ENOEXEC) }
         func frame(_ offset: Int) -> UInt32 {
             envelope.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
         }
@@ -393,6 +395,28 @@ public func ashell_wasmkit_prepare_indexed_fork(_ image: CInt, _ continuation: C
 public func ashell_wasmkit_release_indexed_fork(_ state: UnsafeMutableRawPointer?) {
     guard let state else { return }
     Unmanaged<IndexedWasmKitFork>.fromOpaque(state).release()
+}
+
+// The expected digest belongs to the embedded adapter, never to the held file.
+@_cdecl("ashell_aot_host_prepare")
+public func ashell_aot_host_prepare(_ image: CInt, _ checkpoint: CInt, _ digest: UnsafePointer<UInt8>?,
+                                    _ output: UnsafeMutablePointer<UnsafeMutableRawPointer?>?) -> CInt {
+    guard let output else { return EINVAL }
+    output.pointee = nil
+    guard let digest else { return EINVAL }
+    do {
+        let fork = try IndexedWasmKitFork(image: image, continuation: checkpoint,
+                                        aotDigest: UnsafeBufferPointer(start: digest, count: 32))
+        try fork.module.validateIndexedForkProjection()
+        output.pointee = Unmanaged.passRetained(fork).toOpaque()
+        return 0
+    } catch let error as POSIXError { return error.code.rawValue }
+    catch { return ENOEXEC }
+}
+
+@_cdecl("ashell_aot_host_release")
+public func ashell_aot_host_release(_ state: UnsafeMutableRawPointer?) {
+    ashell_wasmkit_release_indexed_fork(state)
 }
 
 @_cdecl("wasmkit")

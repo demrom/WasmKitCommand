@@ -17,4 +17,8 @@ struct ashell_aot_host {
 struct w2c_ashell__v1 { struct ashell_aot_host *host; };
 struct w2c_wasi__snapshot__preview1 { struct ashell_aot_host *host; };
 
+// Borrow both descriptors during validation. Success returns owned state.
+int ashell_aot_host_prepare(int image, int checkpoint, const uint8_t digest[32], void **state);
+void ashell_aot_host_release(void *state);
+
 #endif
