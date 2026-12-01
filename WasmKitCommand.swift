@@ -1050,14 +1050,7 @@ private final class ProcessBridge {
             let global = UnsafeMutableRawPointer(bitPattern: -2)
             if let call = dlsym(global, "herdr_worker_process_control") {
                 typealias Worker = @convention(c) (Int32, pid_t, Int32) -> Int32
-                let result = unsafeBitCast(call, to: Worker.self)(operation.rawValue, target, value)
-                // A socket pane has the first-hop broker but not the typed
-                // endpoint. Use the same read-only identity as its native image.
-                if operation == .getPID, result == -ENOTSUP,
-                   let legacy = dlsym(global, "ashell_worker_native_process_control") {
-                    return unsafeBitCast(legacy, to: Worker.self)(operation.rawValue, target, value)
-                }
-                return result
+                return unsafeBitCast(call, to: Worker.self)(operation.rawValue, target, value)
             }
             guard operation != .signalPoll, let call = dlsym(global, "herdr_host_process_control"),
                   let scope = openHostScope() else { return -ENOTSUP }
