@@ -895,11 +895,12 @@ private final class ProcessBridge {
                 let (result, status, error) = Self.withoutCancellation { () -> (Int32, Int32, Int32) in
                     var status: Int32 = 0
                     if let job = registered[candidate] {
-                        let jobFlags = flags & 12
+                        // A stop wakes SIGCHLD, but only waitpid consumes it.
+                        let jobFlags: UInt32 = peek ? 6 : flags & 12
                         if jobFlags != 0 {
                             let event = brokerControl(.waitJobEvent, target: candidate, value: Int32(jobFlags))
                             if event > 0 { return (candidate, event, 0) }
-                            if event < 0 { return (event, 0, -event) }
+                            if event < 0 && !peek { return (event, 0, -event) }
                         }
                         let receipt = peek ? job.peek(job.handle) : job.reap(job.handle, &status)
                         let error = receipt < 0 ? -receipt : 0
@@ -1012,13 +1013,15 @@ private final class ProcessBridge {
             let global = UnsafeMutableRawPointer(bitPattern: -2)
             if let create = dlsym(global, "herdr_host_registered_scope") {
                 hostForkScope = unsafeBitCast(create, to: Scope.self)()
-                if let scope = hostForkScope, let input = thread_stdin,
-                   fileno(input) == ios_getstdin(), ios_isatty(STDIN_FILENO) != 0,
+                let input = ios_getstdin()
+                if let scope = hostForkScope, input >= 0,
                    let attach = dlsym(global, "herdr_host_attach_terminal") {
                     typealias Attach = @convention(c) (UnsafeMutableRawPointer, Int32, Int32, Int32, Int32) -> Int32
                     let output = ios_isatty(STDOUT_FILENO) != 0 ? (thread_stdout.map { fileno($0) } ?? -1) : -1
                     let error = ios_isatty(STDERR_FILENO) != 0 ? (thread_stderr.map { fileno($0) } ?? -1) : -1
-                    _ = unsafeBitCast(attach, to: Attach.self)(scope, fileno(input), output, error, ios_gettty())
+                    if ios_isatty(STDIN_FILENO) != 0 || output >= 0 || error >= 0 {
+                        _ = unsafeBitCast(attach, to: Attach.self)(scope, input, output, error, ios_gettty())
+                    }
                 }
             }
         }
