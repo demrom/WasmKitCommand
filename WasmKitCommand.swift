@@ -212,6 +212,16 @@ private final class RegisteredWASIChild {
         let global = UnsafeMutableRawPointer(bitPattern: -2)
         let symbols = ["commit", "reap", "peek", "release"].compactMap { dlsym(global, "herdr_host_\($0)_registered_child") }
         guard symbols.count == 4, let prepare = dlsym(global, "herdr_host_prepare_native_exec") else { throw POSIXError(.ENOTSUP) }
+        let streams = try nativeExecStreams(descriptors)
+        var handle: UnsafeMutableRawPointer?
+        let error = try withEncoded(argv: argv, env: env, descriptors: []) { args, environment, _, _ in
+            unsafeBitCast(prepare, to: PrepareNative.self)(scope, image, args, cwd, environment, streams, &handle)
+        }
+        guard error == 0, let handle else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+        return Self(handle: handle, symbols: symbols)
+    }
+
+    static func nativeExecStreams(_ descriptors: [WASIBridgeToHost.InheritedDescriptor]) throws -> [CInt] {
         let stdio = descriptors.filter { $0.slot < 3 && !$0.closeOnExec }.sorted { $0.slot < $1.slot }
         guard stdio.count == 3 else { throw POSIXError(.ENOTSUP) }
         for (slot, entry) in stdio.enumerated() {
@@ -222,12 +232,7 @@ private final class RegisteredWASIChild {
             guard (mode == O_WRONLY || access.contains(.read)), (mode == O_RDONLY || access.contains(.write)),
                   slot == 0 || mode != O_RDONLY else { throw POSIXError(.EACCES) }
         }
-        var handle: UnsafeMutableRawPointer?
-        let error = try withEncoded(argv: argv, env: env, descriptors: []) { args, environment, _, _ in
-            unsafeBitCast(prepare, to: PrepareNative.self)(scope, image, args, cwd, environment, stdio.map(\.descriptor), &handle)
-        }
-        guard error == 0, let handle else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
-        return Self(handle: handle, symbols: symbols)
+        return stdio.map(\.descriptor)
     }
 
     static func withEncoded<Result>(argv: [String], env: [String], descriptors: [WASIBridgeToHost.InheritedDescriptor],
@@ -719,7 +724,22 @@ private final class ProcessBridge {
                         unsafeBitCast(symbol, to: Prepare.self)(image, args, env, records.baseAddress, descriptors.count,
                                                                metadata.baseAddress, metadata.count, cwd)
                     }
-                    return status == 0 ? 0 : wasiError(status)
+                    if status != ESRCH { return status == 0 ? 0 : wasiError(status) }
+                    // An ordinary socket-pane command has no typed-image
+                    // owner. The native runtime checks that this is a live
+                    // nested worker command before starting a replacement.
+                    typealias RunNested = @convention(c) (UnsafePointer<CChar>, RegisteredWASIChild.Vector,
+                        RegisteredWASIChild.Vector, UnsafePointer<CInt>, CInt, UnsafeMutablePointer<CInt>) -> CInt
+                    guard let run = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ios_run_nested_worker_exec_from_wasi")
+                    else { return wasiError(status) }
+                    let streams = try RegisteredWASIChild.nativeExecStreams(descriptors)
+                    var exitStatus: CInt = 0
+                    let error = try RegisteredWASIChild.withEncoded(argv: argv, env: env, descriptors: []) { args, env, _, _ in
+                        unsafeBitCast(run, to: RunNested.self)(image, args, env, streams, cwd, &exitStatus)
+                    }
+                    if error != 0 { return wasiError(error) }
+                    nativeExecStatus = UInt32(exitStatus)
+                    return 0
                 }
                 guard let scope = openHostScope() else { throw ABIError.unsupported }
                 let job = try RegisteredWASIChild.prepareNativeExec(scope: scope, image: image, cwd: cwd,
@@ -1030,7 +1050,14 @@ private final class ProcessBridge {
             let global = UnsafeMutableRawPointer(bitPattern: -2)
             if let call = dlsym(global, "herdr_worker_process_control") {
                 typealias Worker = @convention(c) (Int32, pid_t, Int32) -> Int32
-                return unsafeBitCast(call, to: Worker.self)(operation.rawValue, target, value)
+                let result = unsafeBitCast(call, to: Worker.self)(operation.rawValue, target, value)
+                // A socket pane has the first-hop broker but not the typed
+                // endpoint. Use the same read-only identity as its native image.
+                if operation == .getPID, result == -ENOTSUP,
+                   let legacy = dlsym(global, "ashell_worker_native_process_control") {
+                    return unsafeBitCast(legacy, to: Worker.self)(operation.rawValue, target, value)
+                }
+                return result
             }
             guard operation != .signalPoll, let call = dlsym(global, "herdr_host_process_control"),
                   let scope = openHostScope() else { return -ENOTSUP }
