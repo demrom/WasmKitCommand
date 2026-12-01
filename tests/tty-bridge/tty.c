@@ -9,6 +9,7 @@
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "keys";
     uint32_t size[2] = {0, 0};
+    if (ashell_tty_size((uint32_t *)(uintptr_t)UINT32_MAX) != -21) return 7;
     if (ashell_tty_size(size) != 0) return 2;
     printf("SIZE %ux%u\n", size[0], size[1]);
     if (ashell_tty_raw(1) != 0) return 3;
