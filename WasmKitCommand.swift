@@ -47,6 +47,69 @@ final class TTYBridge {
         })
     }
 
+    // This import resolves the guest's current file slot, including in an exact
+    // grant. Unlike tty_size/tty_raw it never consults ambient thread streams.
+    func linkProcessTTY(to imports: inout Imports, store: Store, wasi: WASIBridgeToHost) {
+        imports.define(module: "ashell_v1", name: "process_tty",
+            Function(store: store, parameters: [.i32, .i32, .i32, .i32], results: [.i32]) { caller, args in
+                [.i32(UInt32(bitPattern: self.processTTY(caller: caller, wasi: wasi, arguments: args)))]
+            })
+    }
+
+    private func processTTY(caller: borrowing Caller, wasi: WASIBridgeToHost, arguments: [Value]) -> Int32 {
+        let operation = arguments[0].i32
+        let slot = arguments[1].i32
+        let value = Int32(bitPattern: arguments[2].i32)
+        let pointer = arguments[3].i32
+        guard operation <= 3 else { return -28 } // EINVAL
+        typealias Terminal = @convention(c) (CInt, CInt, CInt, UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt64>?) -> CInt
+        typealias ForegroundGroup = @convention(c) (CInt, UInt64, CInt) -> CInt
+        let image = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
+        do {
+            return try WorkerDescriptors.withProcessFileDescriptor(wasi, slot: slot) { fd in
+                guard let symbol = dlsym(image, "ashell_terminal_attributes") else { return -58 } // ENOTSUP
+                let terminal = unsafeBitCast(symbol, to: Terminal.self)
+                if operation < 2 {
+                    guard pointer != 0, let memory = caller.instance?.exports[memory: "memory"] else { return -21 } // EFAULT
+                    do {
+                        let result = try memory.withUnsafeMutableBufferPointer(offset: UInt(pointer), count: 44) {
+                            terminal(fd, CInt(operation), value, $0.baseAddress, nil)
+                        }
+                        return result == 0 ? 0 : Self.terminalError(-result)
+                    } catch { return -21 }
+                }
+                var device: UInt64 = 0
+                let result = terminal(fd, CInt(operation), value, nil, &device)
+                guard result == 0 else { return Self.terminalError(-result) }
+                guard let group = dlsym(image, "ashell_worker_foreground_group") else { return -58 }
+                let status = unsafeBitCast(group, to: ForegroundGroup.self)(CInt(operation), device, value)
+                return status < 0 ? Self.terminalError(-status) : status
+            }
+        } catch WASIAbi.Errno.ENOTSUP { return -59 } // ENOTTY: the slot has no native terminal
+        catch let error as WASIAbi.Errno { return -Int32(error.rawValue) }
+        catch let error as POSIXError { return Self.terminalError(error.code.rawValue) }
+        catch { return -29 } // EIO
+    }
+
+    private static func terminalError(_ error: CInt) -> Int32 {
+        switch error {
+        case EACCES: return -2
+        case EAGAIN: return -6
+        case EBADF: return -8
+        case EFAULT: return -21
+        case EINTR: return -27
+        case EINVAL: return -28
+        case EMFILE: return -33
+        case ENFILE: return -41
+        case ENOTSUP: return -58
+        case ENOTTY: return -59
+        case EPERM: return -63
+        case EPIPE: return -64
+        case ESRCH: return -71
+        default: return -29 // EIO
+        }
+    }
+
     private func size(caller: borrowing Caller, pointer: UInt32) -> Int32 {
         guard ios_isatty(fileno(thread_stdin)) != 0 else { return -59 }  // ENOTTY
         guard let memory = caller.instance?.exports[memory: "memory"] else { return -21 }  // EFAULT
@@ -89,12 +152,32 @@ private final class WorkerDescriptors {
         var key = pthread_key_t()
         let error = pthread_key_create(&key) { pointer in
             let cleanup = Unmanaged<WorkerDescriptors>.fromOpaque(pointer).takeRetainedValue()
+            for descriptor in cleanup.processFiles.reversed() { _ = close(descriptor) }
             for bridge in cleanup.bridges.reversed() { try? bridge.close() }
         }
         return error == 0 ? key : nil
     }()
 
     private var bridges: [WASIBridgeToHost] = []
+    private var processFiles: [CInt] = []
+
+    static func withProcessFileDescriptor<Result>(
+        _ wasi: WASIBridgeToHost, slot: UInt32, _ body: (CInt) -> Result
+    ) throws -> Result {
+        let (cleanup, fd) = try withoutCancellation {
+            let cleanup = try cleanupForCurrentThread()
+            let fd = try wasi.duplicateProcessFileDescriptor(at: slot)
+            cleanup.processFiles.append(fd)
+            return (cleanup, fd)
+        }
+        defer {
+            withoutCancellation {
+                _ = cleanup.processFiles.popLast()
+                _ = close(fd)
+            }
+        }
+        return body(fd)
+    }
 
     private static func cleanupForCurrentThread() throws -> WorkerDescriptors {
         guard let key = cleanupKey else { throw POSIXError(.EAGAIN) }
@@ -379,7 +462,9 @@ public func ashell_wasmkit_prepare_indexed_fork(_ image: CInt, _ continuation: C
             var imports = Imports()
             bridge.link(to: &imports, store: store)
             linkExactProcessRestrictions(to: &imports, store: store)
-            TTYBridge().link(to: &imports, store: store, allowHostTTY: false)
+            let tty = TTYBridge()
+            tty.link(to: &imports, store: store, allowHostTTY: false)
+            tty.linkProcessTTY(to: &imports, store: store, wasi: bridge)
             ProcessBridge(fork: fork).link(to: &imports, store: store)
             _ = try fork.restore(store: store, imports: imports)
         }
@@ -536,6 +621,7 @@ private func runWasmKit(
                 wasi.link(to: &imports, store: store)
                 if exact != nil { linkExactProcessRestrictions(to: &imports, store: store) }
                 tty.link(to: &imports, store: store, allowHostTTY: allowTTY)
+                tty.linkProcessTTY(to: &imports, store: store, wasi: wasi)
                 if let fork {
                     let process = ProcessBridge(fork: fork)
                     process.link(to: &imports, store: store)
