@@ -6,7 +6,7 @@ initializeStreams()
 let arguments = (["wasmkit"] + CommandLine.arguments.dropFirst()).map { strdup($0) }
 defer { arguments.forEach { free($0) } }
 var argv = arguments + [nil]
-let status = argv.withUnsafeMutableBufferPointer { buffer in
+let status = argv.withUnsafeMutableBufferPointer { buffer -> Int32 in
     let argc = Int32(arguments.count)
     if getenv("TEST_EXPLICIT_WORKER_GRANT") != nil {
         typealias Entry = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
