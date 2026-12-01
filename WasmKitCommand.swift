@@ -414,7 +414,6 @@ public func wasmkitWithExactProcessGrant(
     argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?, image: CInt,
     records: UnsafePointer<CInt>?, labels: UnsafePointer<UnsafePointer<CChar>?>?, count: Int, cwd: CInt
 ) -> Int32 {
-    guard image >= 0 else { return 126 }
     return runWithExactProcessGrant(argc: argc, argv: argv, image: image, fork: nil,
                                     records: records, labels: labels, count: count, cwd: cwd)
 }
@@ -424,8 +423,7 @@ public func wasmkitWithIndexedProcessGrant(
     argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?, state: UnsafeMutableRawPointer?,
     records: UnsafePointer<CInt>?, labels: UnsafePointer<UnsafePointer<CChar>?>?, count: Int, cwd: CInt
 ) -> Int32 {
-    guard let state else { return 126 }
-    let fork = Unmanaged<IndexedWasmKitFork>.fromOpaque(state).takeUnretainedValue()
+    let fork = state.map { Unmanaged<IndexedWasmKitFork>.fromOpaque($0).takeUnretainedValue() }
     return runWithExactProcessGrant(argc: argc, argv: argv, image: nil, fork: fork,
                                     records: records, labels: labels, count: count, cwd: cwd)
 }
@@ -435,7 +433,8 @@ private func runWithExactProcessGrant(
     records: UnsafePointer<CInt>?, labels: UnsafePointer<UnsafePointer<CChar>?>?, count: Int, cwd: CInt
 ) -> Int32 {
     do {
-        guard cwd >= -1, (0...256).contains(count), count == 0 || (records != nil && labels != nil) else {
+        guard (image.map { $0 >= 0 } ?? (fork != nil)), cwd >= -1, (0...256).contains(count),
+              count == 0 || (records != nil && labels != nil) else {
             throw POSIXError(.EINVAL)
         }
         var remaining = 128 * 1024

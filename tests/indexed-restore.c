@@ -8,7 +8,7 @@
 void initializeStreams(void);
 
 int main(int argc, char **argv) {
-    assert(argc == 4);
+    assert(argc == 3);
     initializeStreams();
     typedef int (*prepare_fork)(int, int, void **);
     typedef void (*release_fork)(void *);
@@ -24,12 +24,17 @@ int main(int argc, char **argv) {
     // The harness supplies writable copies. Erase them after prepare to make
     // a reopen or deferred parse at commit observable.
     int image = open(argv[1], O_RDWR), snapshot = open(argv[2], O_RDWR);
-    int wrong = open(argv[3], O_RDONLY);
-    assert(image >= 0 && snapshot >= 0 && wrong >= 0);
+    assert(image >= 0 && snapshot >= 0);
     assert(lseek(image, 7, SEEK_SET) == 7 && lseek(snapshot, 9, SEEK_SET) == 9);
-    void *state = &wrong;
-    assert(prepare(image, wrong, &state) == ENOEXEC && !state);
-    assert(close(wrong) == 0);
+    // ASW1 frame (16 bytes), ASFK magic and version (8 bytes), then digest.
+    const off_t digest = 24;
+    unsigned char original;
+    assert(pread(snapshot, &original, 1, digest) == 1);
+    unsigned char changed = original ^ 1;
+    assert(pwrite(snapshot, &changed, 1, digest) == 1);
+    void *state = &snapshot;
+    assert(prepare(image, snapshot, &state) == ENOEXEC && !state);
+    assert(pwrite(snapshot, &original, 1, digest) == 1);
     assert(prepare(image, snapshot, &state) == 0 && state);
     assert(lseek(image, 0, SEEK_CUR) == 7 && lseek(snapshot, 0, SEEK_CUR) == 9);
     assert(ftruncate(image, 0) == 0 && close(image) == 0);
