@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Usage: bash tests/worker-descriptors.sh EMPTY_OUTPUT_DIRECTORY
+# WASMKIT_COMMAND_SWIFT can select the upstream command while keeping the guest
+# and fixture worker identical.
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(dirname "$here")
+out=${1:?output directory required}
+mkdir -p "$out"
+out=$(CDPATH='' cd -- "$out" && pwd)
+test ! -e "$out/host" || { printf 'Use a fresh output directory\n' >&2; exit 2; }
+
+shim="$here/command-host/Sources/ios_system"
+mkdir -p "$out/host/Sources/WasmKitCommand"
+cp "$here/command-host/Package.swift" "$here/command-host/Package.resolved" "$out/host/"
+cp -R "$here/command-host/Sources/Runner" "$out/host/Sources/"
+cp "${WASMKIT_COMMAND_SWIFT:-$root/WasmKitCommand.swift}" "$out/host/Sources/WasmKitCommand/WasmKitCommand.swift"
+xcrun clang -mmacosx-version-min=15.0 -c -fobjc-arc "$shim/streams.m" -I "$shim/include" -o "$out/streams.o"
+xcrun clang -mmacosx-version-min=15.0 -Wall -Wextra -Werror -c "$here/worker-descriptors.c" -o "$out/worker.o"
+wasm-tools parse "$here/worker-descriptors.wat" -o "$out/guest.wasm"
+WASMKIT_SOURCE="${WASMKIT_SOURCE:-$root/WasmKit}" swift build --build-system native \
+    --package-path "$out/host" --scratch-path "$out/host-build" -j 2 \
+    --force-resolved-versions \
+    -Xswiftc -I -Xswiftc "$shim/include" -Xlinker "$out/streams.o" -Xlinker "$out/worker.o"
+# Ordinary command with no inherited descriptors must still run.
+printf '%s\n' '(module (memory (export "memory") 1) (func (export "_start")))' >"$out/control.wat"
+wasm-tools parse "$out/control.wat" -o "$out/control.wasm"
+"$out/host-build/debug/Runner" "$out/control.wasm"
+mkdir "$out/grant" "$out/grant/cwd" "$out/grant/replacement"
+printf 'AB' >"$out/grant/input"
+printf 'C' >"$out/grant/cwd/marker"
+printf 'X' >"$out/grant/replacement/marker"
+(
+    cd "$out/grant"
+    TEST_WORKER_GRANT=1 "$out/host-build/debug/Runner" "$out/guest.wasm"
+)
+# A streams-only grant without preopens must not use legacy path fallbacks.
+wasm-tools parse "$here/worker-streams-only.wat" -o "$out/streams-only.wasm"
+(
+    cd "$out/grant"
+    TEST_WORKER_GRANT=streams "$out/host-build/debug/Runner" "$out/streams-only.wasm" < /dev/null
+    test ! -e ambient
+)

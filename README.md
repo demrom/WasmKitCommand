@@ -18,3 +18,15 @@ bash tests/tty-bridge.sh /private/tmp/wasmkit-tty
 ```
 
 It builds the command against a stand-in for `ios_system`, runs `tests/tty-bridge/tty.c` on a pty and checks the pty's terminal mode before, during and after each run.
+
+## Inherited descriptors
+
+A host can transfer open descriptors to the normal `wasmkit` entry point. The optional `herdr_worker_take_process_capabilities` hook returns an array of three-int records (native FD, guest slot, flags) and a malloc-owned trailer describing directory slots and their guest labels. The command frees any returned trailer, even on error, and takes ownership of descriptor records only on success. Without the capability hook or a worker grant, ordinary commands keep their existing stdio and preopens.
+
+The trailer uses little-endian signed 32-bit fields. The optional first pair `(-1, -2)` marks a complete table; omitted slots stay closed. The pair `(-1, -1)` keeps the standard streams but suppresses default preopens. Each remaining record contains a directory slot and either `-1` (not a preopen) or the byte count of a NUL-terminated UTF-8 guest label. Directory slots below 3 are allowed only in complete tables. Labels are not reopened as native paths. With a complete table, both terminal imports return `-59` (`ENOTTY`) without accessing the host's default streams.
+
+On macOS, use Swift 6.3 or newer and `wasm-tools` to check the normal command with the command-host shim:
+
+```sh
+bash tests/worker-descriptors.sh "$(mktemp -d)"
+```
