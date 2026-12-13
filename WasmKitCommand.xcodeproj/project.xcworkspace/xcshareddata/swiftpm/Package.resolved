@@ -1,6 +1,15 @@
 {
-  "originHash" : "a35631fdd8cb75538752b09c48ae92727835631bad56b8c388b0b34f7cd532da",
+  "originHash" : "034dfe63d722123411375aa35f27cffc3395348b661e391d014ed98167824685",
   "pins" : [
+    {
+      "identity" : "ios_system",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/holzschu/ios_system/",
+      "state" : {
+        "revision" : "544de0c9f6694a60207133b588f2a436493fbe9c",
+        "version" : "3.0.7"
+      }
+    },
     {
       "identity" : "swift-argument-parser",
       "kind" : "remoteSourceControl",
