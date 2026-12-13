@@ -1,3 +1,5 @@
+#include <assert.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -48,9 +50,36 @@ int herdr_worker_duplicate_process_cwd(int *fd) {
     return *fd < 0 ? errno : 0;
 }
 
+int check_explicit_process_grant(int argc, char **argv) {
+    typedef int (*run_exact)(int, char **, int, const int *, const char *const *, ptrdiff_t, int);
+    run_exact run = (run_exact)dlsym(RTLD_DEFAULT, "wasmkit_with_exact_process_grant");
+    if (!run) {
+        fputs("held process grant export unavailable\n", stderr);
+        return 78;
+    }
+    assert(argc == 2);
+    int image = open(argv[1], O_RDONLY | O_CLOEXEC);
+    int file = open("input", O_RDONLY | O_CLOEXEC);
+    int cwd = open("cwd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(image >= 0 && file >= 0 && cwd >= 0);
+    assert(rename("cwd", "moved") == 0 && rename("replacement", "cwd") == 0);
+    assert(lseek(image, 1, SEEK_SET) == 1);
+    int records[] = {file, 8, FD_CLOEXEC | 0x600, file, 9, 0x600, cwd, 2, 0x100};
+    const char *labels[] = {NULL, NULL, "."};
+    argv[1] = "missing-image.wasm";
+    int status = run(argc, argv, image, records, labels, 3, cwd);
+    assert(lseek(image, 0, SEEK_CUR) == 1);
+    assert(fcntl(cwd, F_GETFD) >= 0 && fcntl(file, F_GETFD) >= 0);
+    close(image);
+    close(file);
+    close(cwd);
+    return status;
+}
+
 // Stand-in for the external worker handing ownership to the normal command.
 int herdr_worker_take_process_capabilities(struct process_descriptor *entries, size_t capacity, size_t *count,
                                            void **trailer, size_t *size) {
+    if (getenv("TEST_EXPLICIT_WORKER_GRANT")) _Exit(80); // Exact grants never consult ambient worker state.
     const char *kind = getenv("TEST_WORKER_GRANT");
     if (!kind) return ESRCH;
     if (strcmp(kind, "streams") == 0) {

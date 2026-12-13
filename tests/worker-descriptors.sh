@@ -42,3 +42,18 @@ wasm-tools parse "$here/worker-streams-only.wat" -o "$out/streams-only.wasm"
     TEST_WORKER_GRANT=streams "$out/host-build/debug/Runner" "$out/streams-only.wasm" < /dev/null
     test ! -e ambient
 )
+# Exact export must use the borrowed image and capability table, not argv or TLS.
+run_explicit() {
+    local fixture="$out/$1" guest=$2
+    mkdir -p "$fixture/cwd" "$fixture/replacement"
+    printf 'AB' >"$fixture/input"
+    printf 'C' >"$fixture/cwd/marker"
+    printf 'X' >"$fixture/replacement/marker"
+    (
+        cd "$fixture"
+        TEST_EXPLICIT_WORKER_GRANT=1 "$out/host-build/debug/Runner" "$guest"
+    )
+}
+run_explicit explicit "$out/guest.wasm"
+wasm-tools parse "$here/worker-exact-imports.wat" -o "$out/exact-imports.wasm"
+run_explicit explicit-imports "$out/exact-imports.wasm"
