@@ -42,7 +42,7 @@ bash tests/worker-descriptors.sh "$(mktemp -d)"
 The interpreter exposes two optional `ashell_v1` functions. Use them only with trusted wasm32 libraries built for the command. A library shares the command's memory, function table and privileges. There is no native library lookup.
 
 * `library_open(bytes, length) -> handle` takes the contents of a guest file. The command exports `memory`, `malloc` and a growable `__indirect_function_table`. The interpreter reserves space, links the module, then calls `__wasm_apply_data_relocs` and `__wasm_call_ctors` if present.
-* `library_symbol(handle, name, length) -> index` looks up an exported function by its UTF-8 name and adds a table entry for it. Keep the index for subsequent calls.
+* `library_symbol(handle, name, length) -> index` looks up an exported function by its UTF-8 name. It reuses a nonzero table index for the same function or allocates one if needed. Keep the index for subsequent calls.
 
 All arguments and results are i32. Zero indicates a refused request or a missing function. A malformed module, missing import or failed initializer can trap the command. Libraries live until the process exits or replaces its image. Nested loads during initialization are unsupported.
 
