@@ -37,6 +37,14 @@ On macOS, use Swift 6.3 or newer and `wasm-tools` to check the normal command wi
 bash tests/worker-descriptors.sh "$(mktemp -d)"
 ```
 
+## Native exec in an indexed worker
+
+When a forked command calls exec, the process overlay tries a held WASI image first. For a registered native command it calls `process_spawn` with flag `0x04` set and no file actions (5 for a name lookup, 4 for a path). The worker must provide `ashell_worker_stage_native_exec`. The interpreter or JavaScriptCore unwinds before the registered root starts the new image. A missing hook returns `ENOTSUP`. This path needs the three standard streams and a retained working directory. Extra open files without close-on-exec are unsupported.
+
+For the arm64 Simulator, compile `tests/native-exec-simulator.m` with Foundation, the matching ios_system framework and `-Wl,-export_dynamic`. Put an empty `commandDictionary.plist` beside the executable and pass the WasmKitCommand framework binary and the guest compiled with `wasm-tools parse tests/native-exec.wat`. The test checks the interpreter through the public exact-grant API. A successful handoff prints `WasmKit native exec: PASS`. The test also checks that a guest cannot pass a read-only view of a read-write file to a native child. The worker cannot narrow the underlying descriptor by duplicating it.
+
+For the invalid stack cases, compile `tests/interpreter-indexed-fork.wat` twice, replacing `(mut i32) (i32.const 1024)` with `(mut i64) (i64.const 1024)` and then `i32 (i32.const 1024)`. Run each module through `tests/process-control-simulator.m`. Both must return 28 (WASI EINVAL) before starting a child.
+
 ## wasm2c host imports (probe)
 
 With WABT 1.0.42, run `node aot/wasm2c-imports.cjs GENERATED_HEADER > imports.c`. The generated definitions use the C interface in `aot/ashell-aot-host.h`; rerun the generator whenever the module changes. Only integer calls in `ashell_v1` and `wasi_snapshot_preview1`, and the non-returning Preview 1 `proc_exit`, are supported. The build must treat a nonzero generator status as failure and must not compile its output. The artifact is build-time C, not a dynamic loading path.
