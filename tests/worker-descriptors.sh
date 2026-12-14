@@ -57,3 +57,10 @@ run_explicit() {
 run_explicit explicit "$out/guest.wasm"
 wasm-tools parse "$here/worker-exact-imports.wat" -o "$out/exact-imports.wasm"
 run_explicit explicit-imports "$out/exact-imports.wasm"
+# Run on kernels that support resolving a path beneath a retained descriptor.
+if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
+    wasm-tools parse "$here/process-permissions.wat" -o "$out/permissions.wasm"
+    (umask 022; run_explicit permissions "$out/permissions.wasm")
+    test "$(stat -f %Lp "$out/permissions/moved/marker")" = 600
+    test "$(stat -f %Lp "$out/permissions/cwd/marker")" = 644
+fi
