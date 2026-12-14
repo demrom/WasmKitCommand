@@ -49,6 +49,10 @@ run_explicit() {
     printf 'AB' >"$fixture/input"
     printf 'C' >"$fixture/cwd/marker"
     printf 'X' >"$fixture/replacement/marker"
+    if [[ $1 == permissions ]]; then
+        printf 'W' >"$fixture/cwd/writable"
+        printf 'S' >"$fixture/cwd/sentry"
+    fi
     (
         cd "$fixture"
         TEST_EXPLICIT_WORKER_GRANT=1 "$out/host-build/debug/Runner" "$guest"
@@ -63,4 +67,7 @@ if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
     (umask 022; run_explicit permissions "$out/permissions.wasm")
     test "$(stat -f %Lp "$out/permissions/moved/marker")" = 600
     test "$(stat -f %Lp "$out/permissions/cwd/marker")" = 644
+    test "$(stat -f %Lp "$out/permissions/moved/writable")" = 600
+    test "$(stat -f %Lp "$out/permissions/moved/sentry")" = 644
+    test "$(stat -f %Lp "$out/permissions/input")" = 644
 fi
