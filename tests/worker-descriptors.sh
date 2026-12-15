@@ -67,6 +67,10 @@ wasm-tools parse "$here/worker-exact-imports.wat" -o "$out/exact-imports.wasm"
 run_explicit explicit-imports "$out/exact-imports.wasm"
 # Run on kernels that support resolving a path beneath a retained descriptor.
 if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
+    wasm-tools parse "$here/process-root.wat" -o "$out/root.wasm"
+    mkdir -p "$out/scene/cwd"
+    printf C > "$out/scene/cwd/marker"
+    (cd "$out/scene" && "$out/host-build/debug/Runner" "$out/root.wasm")
     wasm-tools parse "$here/process-spawn.wat" -o "$out/spawn.wasm"
     run_explicit spawn "$out/spawn.wasm"
     wasm-tools parse "$here/process-permissions.wat" -o "$out/permissions.wasm"

@@ -160,6 +160,10 @@ private final class WorkerDescriptors {
                 }
                 entries.append(.init(descriptor: cwd, slot: 3, closeOnExec: false, kind: .directory(preopen: ".")))
                 entries.append(.init(descriptor: root, slot: 4, closeOnExec: false, kind: .directory(preopen: "/")))
+                // The SDK resolves absolute paths through a separate retained
+                // grant. Keep 3 and 4 for binaries using Preview 1 discovery.
+                entries.append(.init(descriptor: root, slot: WASIBridgeToHost.processRootSelector,
+                                     closeOnExec: false, kind: .directory(preopen: "/")))
                 defer { close(root); close(cwd) }
                 let cleanup = try withoutCancellation {
                     try claimSceneInput(global: global)
@@ -992,11 +996,13 @@ private final class AOTHost {
                 // retains the open description but does not grant another preopen.
                 for (operation, source, target) in actions {
                     guard operation == 1 || operation == 2 else { throw WASIAbi.Errno.ENOTSUP }
-                    guard let entry = slots[source] else { throw WASIAbi.Errno.EBADF }
+                    guard source < WASIBridgeToHost.processRootSelector, let entry = slots[source] else {
+                        throw WASIAbi.Errno.EBADF
+                    }
                     if operation == 2 {
                         slots.removeValue(forKey: source)
                     } else {
-                        guard target < UInt32(Int32.max) else { throw WASIAbi.Errno.EBADF }
+                        guard target < WASIBridgeToHost.processRootSelector else { throw WASIAbi.Errno.EBADF }
                         let kind: WASIBridgeToHost.InheritedDescriptor.Kind
                         if source != target, case .directory = entry.kind { kind = .directory(preopen: nil) }
                         else { kind = entry.kind }
@@ -1238,6 +1244,7 @@ private final class AOTHost {
         case ("process_spawn_at", 10): return try spawnImage(args, in: memory)
         case ("process_spawn", 10): return try spawn(args, in: memory, allowExec: allowExec)
         case ("process_wait", 3): return try wait(CInt(bitPattern: args[0]), args[1], args[2], in: memory)
+        case ("process_has_root", 0): return wasi.hasProcessRootDirectory ? 1 : 0
         case ("process_has_cwd", 0): return wasi.hasProcessWorkingDirectory ? 1 : 0
         case ("process_tty", 4):
             return try processTerminal(wasi, memory, operation: args[0], slot: args[1], value: args[2], pointer: args[3])
@@ -1293,9 +1300,9 @@ private final class JSCWASICommand {
     private static let processArity = [
         "process_fork": 2, "process_pipe": 1, "process_wait": 3, "process_kill": 2, "process_tty": 4,
         "process_dup": 2, "process_dup2": 2, "process_fd_flags": 2, "process_identity": 1,
-        "process_control": 3, "process_has_cwd": 0, "process_chdir_at": 3,
+        "process_control": 3, "process_has_cwd": 0, "process_has_root": 0, "process_chdir_at": 3,
         "process_chmod_at": 4, "process_fchmod": 2,
-        "process_spawn": 10, "process_exec_at": 7,
+        "process_spawn": 10, "process_spawn_at": 10, "process_exec_at": 7,
     ]
 
     private let context: JSContext
@@ -1850,6 +1857,10 @@ private func linkProcessControl(to imports: inout Imports, store: Store) {
 }
 
 private func linkProcessDirectory(to imports: inout Imports, store: Store, exactWASI: WASIBridgeToHost?) {
+    imports.define(module: "ashell_v1", name: "process_has_root",
+        Function(store: store, parameters: [], results: [.i32]) { _, _ in
+            [.i32(exactWASI?.hasProcessRootDirectory == true ? 1 : 0)]
+        })
     imports.define(module: "ashell_v1", name: "process_has_cwd",
         Function(store: store, parameters: [], results: [.i32]) { _, _ in
             [.i32(exactWASI?.hasProcessWorkingDirectory == true ? 1 : 0)]
@@ -2063,7 +2074,7 @@ private func runWasmKit(
             defer { tty.restore() }
             let needsExact = parentImage != nil || module.imports.contains {
                 $0.module == "ashell_v1" && ($0.name == "process_exec_at" || $0.name == "process_spawn_at" || $0.name == "process_spawn" ||
-                    $0.name == "process_chmod_at" || $0.name == "process_fchmod")
+                    $0.name == "process_has_root" || $0.name == "process_chmod_at" || $0.name == "process_fchmod")
             }
             let exitCode = try WorkerDescriptors.run(arguments: arguments, environment: environment, exact: exact,
                                                        indexedSceneRoot: needsExact) { wasi, allowTTY in

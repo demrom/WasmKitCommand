@@ -192,3 +192,13 @@ int ashell_worker_reap_indexed_fork(void *job, int *status) {
 void ashell_worker_release_indexed_fork(void *job) {
     free(job);
 }
+
+int ashell_scene_open_indexed_preopens(int *cwd, int *root) {
+    *cwd = open("cwd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (*cwd < 0) return errno;
+    *root = openat(*cwd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (*root >= 0) return 0;
+    int error = errno;
+    close(*cwd);
+    return error;
+}
