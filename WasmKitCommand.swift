@@ -172,7 +172,7 @@ private final class WorkerDescriptors {
                 entries.append(.init(descriptor: root, slot: 4, closeOnExec: false, kind: .directory(preopen: "/")))
                 // The SDK resolves absolute paths through a separate retained
                 // grant. Keep 3 and 4 for binaries using Preview 1 discovery.
-                entries.append(.init(descriptor: root, slot: WASIBridgeToHost.processRootSelector,
+                entries.append(.init(descriptor: root, slot: WASIBridgeToHost.processRootRecordSlot,
                                      closeOnExec: false, kind: .directory(preopen: "/")))
                 defer { close(root); close(cwd) }
                 let cleanup = try withoutCancellation {
@@ -1027,17 +1027,19 @@ private final class AOTHost {
         let pid = try wasi.withProcessExecutable(directory: args[0], path: path) { image in
             try wasi.withExactProcessSnapshot { entries, cwd in
                 var slots = Dictionary(uniqueKeysWithValues: entries.map { ($0.slot, $0) })
+                let limit = slots[WASIBridgeToHost.processRootRecordSlot] == nil
+                    ? WASIBridgeToHost.processRootRecordSlot : WASIBridgeToHost.processRootSelector
                 // File actions run in order, before close-on-exec. Duplication
                 // retains the open description but does not grant another preopen.
                 for (operation, source, target) in actions {
                     guard operation == 1 || operation == 2 else { throw WASIAbi.Errno.ENOTSUP }
-                    guard source < WASIBridgeToHost.processRootSelector, let entry = slots[source] else {
+                    guard source < limit, let entry = slots[source] else {
                         throw WASIAbi.Errno.EBADF
                     }
                     if operation == 2 {
                         slots.removeValue(forKey: source)
                     } else {
-                        guard target < WASIBridgeToHost.processRootSelector else { throw WASIAbi.Errno.EBADF }
+                        guard target < limit else { throw WASIAbi.Errno.EBADF }
                         let kind: WASIBridgeToHost.InheritedDescriptor.Kind
                         if source != target, case .directory = entry.kind { kind = .directory(preopen: nil) }
                         else { kind = entry.kind }
