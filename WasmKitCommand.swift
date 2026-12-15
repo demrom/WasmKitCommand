@@ -1334,6 +1334,16 @@ private final class AOTHost {
         case ("process_spawn_at", 10): return try spawnImage(args, in: memory)
         case ("process_spawn", 10): return try spawn(args, in: memory, allowExec: allowExec)
         case ("process_wait", 3): return try wait(CInt(bitPattern: args[0]), args[1], args[2], in: memory)
+        case ("process_getcwd", 2):
+            guard args[0] != 0 else { throw WASIAbi.Errno.EFAULT }
+            let bytes = Array(try wasi.processWorkingDirectoryPath().utf8) + [UInt8(0)]
+            guard bytes.count <= args[1] else { throw WASIAbi.Errno.ERANGE }
+            try memory.withUnsafeMutableBufferPointer(offset: UInt(args[0]), count: bytes.count) { buffer in
+                bytes.withUnsafeBytes { source in
+                    buffer.baseAddress!.copyMemory(from: source.baseAddress!, byteCount: bytes.count)
+                }
+            }
+            return 0
         case ("process_has_root", 0): return wasi.hasProcessRootDirectory ? 1 : 0
         case ("process_has_cwd", 0): return wasi.hasProcessWorkingDirectory ? 1 : 0
         case ("process_tty", 4):
@@ -1390,7 +1400,7 @@ private final class JSCWASICommand {
     private static let processArity = [
         "process_fork": 2, "process_pipe": 1, "process_wait": 3, "process_kill": 2, "process_tty": 4,
         "process_dup": 2, "process_dup2": 2, "process_fd_flags": 2, "process_identity": 1,
-        "process_control": 3, "process_has_cwd": 0, "process_has_root": 0, "process_chdir_at": 3,
+        "process_control": 3, "process_has_cwd": 0, "process_has_root": 0, "process_getcwd": 2, "process_chdir_at": 3,
         "process_chmod_at": 4, "process_fchmod": 2, "process_stat_at": 5, "process_fstat": 2,
         "process_open_at": 5, "process_mkdir_at": 4,
         "process_spawn": 10, "process_spawn_at": 10, "process_exec_at": 7,
@@ -1905,7 +1915,7 @@ private func decodeExactGrant(
 private func linkInterpreterDescriptors(to imports: inout Imports, store: Store, host: AOTHost) {
     for (name, arity) in [("process_dup", 2), ("process_dup2", 2), ("process_fd_flags", 2),
                           ("process_chmod_at", 4), ("process_fchmod", 2),
-                          ("process_stat_at", 5), ("process_fstat", 2), ("process_open_at", 5), ("process_mkdir_at", 4),
+                          ("process_stat_at", 5), ("process_fstat", 2), ("process_getcwd", 2), ("process_open_at", 5), ("process_mkdir_at", 4),
                           ("process_pipe", 1), ("process_identity", 1), ("process_spawn", 10),
                           ("process_spawn_at", 10), ("process_wait", 3), ("process_kill", 2)] {
         imports.define(module: "ashell_v1", name: name,
@@ -2143,7 +2153,7 @@ private func runWasmKit(
             defer { tty.restore() }
             let needsExact = parentImage != nil || module.imports.contains {
                 $0.module == "ashell_v1" && ($0.name == "process_exec_at" || $0.name == "process_spawn_at" || $0.name == "process_spawn" ||
-                    $0.name == "process_has_root" || $0.name == "process_chmod_at" || $0.name == "process_fchmod" ||
+                    $0.name == "process_has_root" || $0.name == "process_getcwd" || $0.name == "process_chmod_at" || $0.name == "process_fchmod" ||
                     $0.name == "process_stat_at" || $0.name == "process_fstat" ||
                     $0.name == "process_open_at" || $0.name == "process_mkdir_at")
             }
