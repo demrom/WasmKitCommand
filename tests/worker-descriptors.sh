@@ -86,7 +86,7 @@ if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
     check_creation 022 750 640
     check_creation 077 700 600
     wasm-tools parse "$here/process-spawn.wat" -o "$out/spawn.wasm"
-    run_explicit spawn "$out/spawn.wasm"
+    K=parent run_explicit spawn "$out/spawn.wasm"
     wasm-tools parse "$here/process-permissions.wat" -o "$out/permissions.wasm"
     (umask 022; run_explicit permissions "$out/permissions.wasm")
     test "$(stat -f %Lp "$out/permissions/moved/marker")" = 600

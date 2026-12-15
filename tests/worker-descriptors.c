@@ -155,7 +155,7 @@ struct grant_slot {
 // Own the submitted inputs until wait, after all borrowed Swift buffers expire.
 struct pending_spawn {
     int image, directory, records[6];
-    char *argv[4], *label;
+    char *argv[4], *label, *environment;
 };
 
 static int copy_fd(int fd) {
@@ -180,6 +180,8 @@ int ashell_worker_submit_indexed_spawn(const char *const *argv, const char *cwd,
         pending->argv[i] = strdup(argv[i]);
         assert(pending->argv[i]);
     }
+    pending->environment = strdup(env[0]);
+    assert(pending->environment);
     pending->label = strdup(slots[0].label);
     assert(pending->label && !slots[1].label);
     for (size_t i = 0; i < count; i++) {
@@ -213,7 +215,19 @@ int ashell_worker_reap_indexed_fork(void *job, int *status) {
     pending->image = -1;
     assert(!error && state);
     const char *labels[] = {pending->label, NULL};
+    // The test host reads its environment through NSProcessInfo. Temporarily
+    // install the submitted variable while the delayed child is running.
+    const char *old = getenv("K");
+    char *saved = old ? strdup(old) : NULL;
+    assert(!old || saved);
+    assert(!putenv(pending->environment));
     *status = run(3, pending->argv, state, pending->records, labels, 2, pending->directory) << 8;
+    if (saved) {
+        assert(!setenv("K", saved, 1));
+        free(saved);
+    } else {
+        assert(!unsetenv("K"));
+    }
     release(state);
     return 1;
 }
@@ -225,6 +239,7 @@ void ashell_worker_release_indexed_fork(void *job) {
     close(pending->records[0]);
     close(pending->records[3]);
     free(pending->label);
+    free(pending->environment);
     for (size_t i = 0; i < 3; i++) free(pending->argv[i]);
     free(pending);
 }

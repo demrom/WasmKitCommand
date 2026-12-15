@@ -13,11 +13,13 @@
   (data (i32.const 80) "\38\00\00\00\03\00\00\00")
   ;; Duplicate a close-on-exec slot before closing another in the child.
   (data (i32.const 96) "\01\00\00\00\08\00\00\00\07\00\00\00\02\00\00\00\09\00\00\00\00\00\00\00")
-  (data (i32.const 184) "\a0\00\00\00\01\00\00\00")
+  (data (i32.const 184) "\d0\00\00\00\01\00\00\00")
+  ;; POSIX permits closing the same in-range number twice.
+  (data (i32.const 120) "\02\00\00\00\09\00\00\00\00\00\00\00")
   ;; The SDK appends group, blocked and ignored signal words to file actions.
-  (data (i32.const 120) "\03\00\00\00\01\00\00\00\00\00\00\00")
-  (data (i32.const 132) "\04\00\00\00\02\00\00\00\00\00\00\00")
-  (data (i32.const 144) "\05\00\00\00\01\00\00\00\00\00\00\00")
+  (data (i32.const 132) "\03\00\00\00\01\00\00\00\00\00\00\00")
+  (data (i32.const 144) "\04\00\00\00\02\00\00\00\00\00\00\00")
+  (data (i32.const 156) "\05\00\00\00\01\00\00\00\00\00\00\00")
   (func $run (param $size i32) (param $count i32) (result i32)
     (call $spawn (i32.const 2) (i32.const 16) (local.get $size)
       (i32.const 64) (i32.const 2) (i32.const 80) (i32.const 1)
@@ -31,9 +33,12 @@
       (then (call $exit (i32.const 94))))
     (if (i32.ne (i32.load (i32.const 172)) (i32.const 5888)) (then (call $exit (i32.const 95))))
     ;; Closing slot 9 in the child must leave the parent able to read the next byte.
+    (i32.store (i32.const 192) (i32.const 0))
+    (i32.store8 (i32.const 208) (i32.const 0))
     (if (call $read (i32.const 9) (i32.const 184) (i32.const 1) (i32.const 192))
       (then (call $exit (i32.const 96))))
-    (if (i32.ne (i32.load8_u (i32.const 160)) (i32.const 66)) (then (call $exit (i32.const 97)))))
+    (if (i32.ne (i32.load (i32.const 192)) (i32.const 1)) (then (call $exit (i32.const 98))))
+    (if (i32.ne (i32.load8_u (i32.const 208)) (i32.const 66)) (then (call $exit (i32.const 97)))))
   (func (export "_start")
-    (call $exercise (i32.const 2))
-    (call $exercise (i32.const 5))))
+    (call $exercise (i32.const 3))
+    (call $exercise (i32.const 6))))
