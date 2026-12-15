@@ -1218,16 +1218,69 @@ private final class AOTHost {
         }
     }
 
+    // ashell_v1 process_stat is independent of Darwin's padding and field widths.
+    private func writeStat(_ info: Darwin.stat, at address: UInt32, in memory: some GuestMemory) throws {
+        let wide: [Int64] = [
+            Int64(info.st_dev), Int64(bitPattern: info.st_ino), Int64(info.st_nlink), Int64(info.st_rdev),
+            info.st_size, Int64(info.st_blksize), info.st_blocks,
+            Int64(info.st_atimespec.tv_sec), Int64(info.st_mtimespec.tv_sec), Int64(info.st_ctimespec.tv_sec),
+        ]
+        var words = wide.flatMap { [UInt32(truncatingIfNeeded: $0), UInt32(truncatingIfNeeded: $0 >> 32)] }
+        words += [UInt32(info.st_mode), info.st_uid, info.st_gid, UInt32(info.st_atimespec.tv_nsec),
+                  UInt32(info.st_mtimespec.tv_nsec), UInt32(info.st_ctimespec.tv_nsec)]
+        try write(words, at: address, in: memory)
+    }
+
+    private func creationMode(_ requested: UInt32) throws -> UInt32 {
+        // Read the logical process mask from the broker. Changing Darwin's
+        // process-wide umask would race with commands in other panes.
+        let mask = try processControl(7, 1, 0)
+        guard mask <= 0o777 else { throw WASIAbi.Errno.EIO }
+        return requested & ~UInt32(mask)
+    }
+
+    private func createFile(directory: UInt32, path: String, flags: UInt32, mode: UInt32) throws -> CInt {
+        // WASI SDK 34 fcntl.h encodes Preview 1 fdflags in the low five
+        // bits and oflags at bit 12. Never pass these through as Darwin flags.
+        guard flags & ~UInt32(0x1f00_f01f) == 0 else { throw WASIAbi.Errno.EINVAL }
+        let access: FileAccessMode
+        switch flags & 0x1e00_0000 {
+        case 0x0400_0000: access = .read
+        case 0x1000_0000: access = .write
+        case 0x1400_0000: access = [.read, .write]
+        default: throw WASIAbi.Errno.EINVAL
+        }
+        let fd = try wasi.openProcessFile(directory: directory, path: path,
+            oflags: .init(rawValue: (flags >> 12) & 15), accessMode: access,
+            fdflags: .init(rawValue: UInt16(flags & 31)), symlinkFollow: flags & 0x0100_0000 == 0,
+            mode: creationMode(mode))
+        return CInt(bitPattern: fd)
+    }
+
     func invoke(_ name: String, _ args: [UInt32], in memory: some GuestMemory, allowExec: Bool = false) throws -> CInt {
         switch (name, args.count) {
         case ("process_dup", 2): return try wasi.duplicateProcessDescriptor(args[0], minimum: args[1])
         case ("process_dup2", 2): try wasi.duplicateProcessDescriptor(args[0], to: args[1]); return 0
         case ("process_fd_flags", 2): return try wasi.processDescriptorFlags(args[0], value: CInt(bitPattern: args[1]))
-        case ("process_chmod_at", 4):
+        case ("process_fstat", 2):
+            try writeStat(wasi.processStat(at: args[0]), at: args[1], in: memory)
+            return 0
+        case ("process_chmod_at", 4), ("process_stat_at", 5), ("process_open_at", 5), ("process_mkdir_at", 4):
             guard args[2] != 0 else { throw WASIAbi.Errno.ENOENT }
             guard args[2] < PATH_MAX else { throw WASIAbi.Errno.ENAMETOOLONG }
             let path = try ProcessInput(memory: memory).string(args[1], args[2])
-            try wasi.setProcessPermissions(directory: args[0], path: path, mode: args[3])
+            switch name {
+            case "process_stat_at":
+                guard args[3] <= 1 else { throw WASIAbi.Errno.EINVAL }
+                let info = try wasi.processStat(directory: args[0], path: path, symlinkFollow: args[3] != 0)
+                try writeStat(info, at: args[4], in: memory)
+            case "process_open_at":
+                return try createFile(directory: args[0], path: path, flags: args[3], mode: args[4])
+            case "process_mkdir_at":
+                try wasi.createProcessDirectory(directory: args[0], path: path, mode: creationMode(args[3]))
+            default:
+                try wasi.setProcessPermissions(directory: args[0], path: path, mode: args[3])
+            }
             return 0
         case ("process_fchmod", 2):
             try wasi.setProcessPermissions(at: args[0], mode: args[1])
@@ -1301,7 +1354,8 @@ private final class JSCWASICommand {
         "process_fork": 2, "process_pipe": 1, "process_wait": 3, "process_kill": 2, "process_tty": 4,
         "process_dup": 2, "process_dup2": 2, "process_fd_flags": 2, "process_identity": 1,
         "process_control": 3, "process_has_cwd": 0, "process_has_root": 0, "process_chdir_at": 3,
-        "process_chmod_at": 4, "process_fchmod": 2,
+        "process_chmod_at": 4, "process_fchmod": 2, "process_stat_at": 5, "process_fstat": 2,
+        "process_open_at": 5, "process_mkdir_at": 4,
         "process_spawn": 10, "process_spawn_at": 10, "process_exec_at": 7,
     ]
 
@@ -1819,6 +1873,7 @@ private func decodeExactGrant(
 private func linkInterpreterDescriptors(to imports: inout Imports, store: Store, host: AOTHost) {
     for (name, arity) in [("process_dup", 2), ("process_dup2", 2), ("process_fd_flags", 2),
                           ("process_chmod_at", 4), ("process_fchmod", 2),
+                          ("process_stat_at", 5), ("process_fstat", 2), ("process_open_at", 5), ("process_mkdir_at", 4),
                           ("process_pipe", 1), ("process_identity", 1), ("process_spawn", 10),
                           ("process_spawn_at", 10), ("process_wait", 3), ("process_kill", 2)] {
         imports.define(module: "ashell_v1", name: name,
@@ -2074,7 +2129,9 @@ private func runWasmKit(
             defer { tty.restore() }
             let needsExact = parentImage != nil || module.imports.contains {
                 $0.module == "ashell_v1" && ($0.name == "process_exec_at" || $0.name == "process_spawn_at" || $0.name == "process_spawn" ||
-                    $0.name == "process_has_root" || $0.name == "process_chmod_at" || $0.name == "process_fchmod")
+                    $0.name == "process_has_root" || $0.name == "process_chmod_at" || $0.name == "process_fchmod" ||
+                    $0.name == "process_stat_at" || $0.name == "process_fstat" ||
+                    $0.name == "process_open_at" || $0.name == "process_mkdir_at")
             }
             let exitCode = try WorkerDescriptors.run(arguments: arguments, environment: environment, exact: exact,
                                                        indexedSceneRoot: needsExact) { wasi, allowTTY in

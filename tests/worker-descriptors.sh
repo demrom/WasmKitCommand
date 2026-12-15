@@ -71,6 +71,10 @@ if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
     mkdir -p "$out/scene/cwd"
     printf C > "$out/scene/cwd/marker"
     (cd "$out/scene" && "$out/host-build/debug/Runner" "$out/root.wasm")
+    wasm-tools parse "$here/process-stat.wat" -o "$out/stat.wasm"
+    (umask 022; cd "$out/scene" && "$out/host-build/debug/Runner" "$out/stat.wasm")
+    test "$(stat -f %Lp "$out/scene/cwd/dir")" = 750
+    test "$(stat -f %Lp "$out/scene/cwd/dir/key")" = 640
     wasm-tools parse "$here/process-spawn.wat" -o "$out/spawn.wasm"
     run_explicit spawn "$out/spawn.wasm"
     wasm-tools parse "$here/process-permissions.wat" -o "$out/permissions.wasm"

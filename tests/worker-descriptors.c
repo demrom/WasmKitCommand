@@ -202,3 +202,13 @@ int ashell_scene_open_indexed_preopens(int *cwd, int *root) {
     close(*cwd);
     return error;
 }
+
+int ashell_host_process_control(int operation, int target, int value) {
+    static int mask = 0022;
+    if (operation != 7) return -ENOTSUP;
+    if (target == 1 && value == 0) return mask;
+    if (target != 0) return -EINVAL;
+    int previous = mask;
+    mask = value & 0777;
+    return previous;
+}
