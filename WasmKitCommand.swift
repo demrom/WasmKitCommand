@@ -1140,7 +1140,9 @@ private final class AOTHost {
             try stageNativeExec(path, argv, env)
             throw NativeExecReady()
         }
-        guard !path.isEmpty, argv.first == path, flags & 1 != 0 || path.contains("/") else { throw WASIAbi.Errno.ENOTSUP }
+        // argv[0] may be an alias. Only the requested path selects the registered command.
+        guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
+        guard flags & 1 != 0 || path.contains("/") else { throw WASIAbi.Errno.ENOTSUP }
         let actions = try input.actions(args[6], args[7])
         let global = UnsafeMutableRawPointer(bitPattern: -2)
         guard let submit = dlsym(global, "ashell_wasi_spawn_stock"),
