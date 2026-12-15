@@ -27,6 +27,8 @@ WASMKIT_SOURCE="${WASMKIT_SOURCE:-$root/WasmKit}" swift build --build-system nat
 printf '%s\n' '(module (memory (export "memory") 1) (func (export "_start")))' >"$out/control.wat"
 wasm-tools parse "$out/control.wat" -o "$out/control.wasm"
 "$out/host-build/debug/Runner" "$out/control.wasm"
+wasm-tools parse "$here/process-empty-env.wat" -o "$out/empty-env.wasm"
+env -i K= "$out/host-build/debug/Runner" "$out/empty-env.wasm"
 mkdir "$out/grant" "$out/grant/cwd" "$out/grant/replacement"
 printf 'AB' >"$out/grant/input"
 printf 'C' >"$out/grant/cwd/marker"

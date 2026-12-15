@@ -14,6 +14,16 @@ import JavaScriptCore
 internal import SystemPackage
 import ios_system
 
+private func commandEnvironment(_ entries: [String]) -> [String: String] {
+    var environment: [String: String] = [:]
+    for entry in entries {
+        if let equals = entry.firstIndex(of: "="), equals != entry.startIndex {
+            environment[String(entry[..<equals])] = String(entry[entry.index(after: equals)...])
+        }
+    }
+    return environment
+}
+
 func convertCArguments(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?) -> [String]? {
     
     var args = [String]()
@@ -1640,12 +1650,7 @@ public func wasmJSCWithIndexedProcessGrant(
     do {
         let grant = try decodeExactGrant(records, labels, count, cwd)
         let rawEnvironment = environmentAsArray()?.compactMap { $0 as? String } ?? []
-        var environment: [String: String] = [:]
-        for entry in rawEnvironment {
-            if let equals = entry.firstIndex(of: "="), equals != entry.startIndex {
-                environment[String(entry[..<equals])] = String(entry[entry.index(after: equals)...])
-            }
-        }
+        let environment = commandEnvironment(rawEnvironment)
         return try WorkerDescriptors.run(arguments: Array(args.dropFirst()), environment: environment, exact: grant) { wasi, _ in
             try JSCWASICommand(fork: fork, host: AOTHost(wasi: wasi, fork: fork, arguments: args,
                 environment: rawEnvironment)).run()
@@ -2131,25 +2136,7 @@ private func runWasmKit(
             if exact == nil && arguments[0].hasSuffix(".wasm3") {
                 arguments[0].removeLast(".wasm3".count)
             }
-            var environment : [String : String] = [:]
-            if let localEnvironment = environmentAsArray() {
-                for variable in localEnvironment {
-                    if let envVar = variable as? String {
-                        let components = envVar.components(separatedBy:"=")
-                        if (components.count <= 1) {
-                            continue
-                        }
-                        let name = components[0]
-                        var value = envVar
-                        if (value.count > name.count + 1) {
-                            value.removeFirst(name.count + 1)
-                        } else {
-                            continue
-                        }
-                        environment[name] = value
-                    }
-                }
-            }
+            let environment = commandEnvironment(environmentAsArray()?.compactMap { $0 as? String } ?? [])
             let tty = TTYBridge()
             defer { tty.restore() }
             let needsExact = parentImage != nil || module.imports.contains {
