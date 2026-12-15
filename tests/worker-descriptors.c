@@ -144,3 +144,51 @@ fail:
     if (file >= 0) close(file);
     return result;
 }
+
+// Stand in for the external worker broker. The child runs through the public
+// spawn exports with no continuation and only its inherited grant.
+struct grant_slot {
+    struct process_descriptor entry;
+    const char *label;
+};
+
+int ashell_worker_submit_indexed_spawn(const char *const *argv, const char *cwd,
+        const char *const *env, const struct grant_slot *slots, size_t count,
+        int directory, int image, void **job, int *pid) {
+    (void)cwd;
+    int (*prepare)(int, int, void **) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_prepare_indexed_spawn");
+    int (*run)(int, char **, void *, const int *, const char *const *, ptrdiff_t, int) =
+        dlsym(RTLD_DEFAULT, "wasmkit_with_spawn_process_grant");
+    void (*release)(void *) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_release_indexed_spawn");
+    assert(prepare && run && release);
+    assert(!strcmp(argv[0], "wasmkit") && !strcmp(argv[1], "alias") && !strcmp(argv[2], "two words") && !argv[3]);
+    assert(!strcmp(env[0], "K=V") && !env[1]);
+    assert(count == 2 && slots[0].entry.slot == 2 && !strcmp(slots[0].label, "."));
+    assert(slots[1].entry.slot == 7 && !(slots[1].entry.flags & FD_CLOEXEC));
+    void *state = NULL;
+    int error = prepare(image, -1, &state);
+    if (error) return error;
+    assert(state);
+    int records[6];
+    const char *labels[2];
+    for (size_t i = 0; i < count; i++) {
+        memcpy(records + 3*i, &slots[i].entry, sizeof slots[i].entry);
+        labels[i] = slots[i].label;
+    }
+    int *status = malloc(sizeof *status);
+    assert(status);
+    *status = run(3, (char **)argv, state, records, labels, count, directory) << 8;
+    release(state);
+    *job = status;
+    *pid = 42;
+    return 0;
+}
+
+int ashell_worker_reap_indexed_fork(void *job, int *status) {
+    *status = *(int *)job;
+    return 1;
+}
+
+void ashell_worker_release_indexed_fork(void *job) {
+    free(job);
+}
