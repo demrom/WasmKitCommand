@@ -75,9 +75,16 @@ if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
     printf C > "$out/scene/cwd/marker"
     (cd "$out/scene" && "$out/host-build/debug/Runner" "$out/root.wasm")
     wasm-tools parse "$here/process-stat.wat" -o "$out/stat.wasm"
-    (umask 022; cd "$out/scene" && "$out/host-build/debug/Runner" "$out/stat.wasm")
-    test "$(stat -f %Lp "$out/scene/cwd/dir")" = 750
-    test "$(stat -f %Lp "$out/scene/cwd/dir/key")" = 640
+    # The guest applies 027. A stricter native mask must keep its restrictions.
+    check_creation() {
+        local mask=$1 fixture="$out/creation-$1"
+        mkdir -p "$fixture/cwd"
+        (umask "$mask"; cd "$fixture" && "$out/host-build/debug/Runner" "$out/stat.wasm")
+        test "$(stat -f %Lp "$fixture/cwd/dir")" = "$2"
+        test "$(stat -f %Lp "$fixture/cwd/dir/key")" = "$3"
+    }
+    check_creation 022 750 640
+    check_creation 077 700 600
     wasm-tools parse "$here/process-spawn.wat" -o "$out/spawn.wasm"
     run_explicit spawn "$out/spawn.wasm"
     wasm-tools parse "$here/process-permissions.wat" -o "$out/permissions.wasm"

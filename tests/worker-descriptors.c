@@ -152,34 +152,42 @@ struct grant_slot {
     const char *label;
 };
 
+// Own the submitted inputs until wait, after all borrowed Swift buffers expire.
+struct pending_spawn {
+    int image, directory, records[6];
+    char *argv[4], *label;
+};
+
+static int copy_fd(int fd) {
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 5);
+    assert(copy >= 0);
+    return copy;
+}
+
 int ashell_worker_submit_indexed_spawn(const char *const *argv, const char *cwd,
         const char *const *env, const struct grant_slot *slots, size_t count,
         int directory, int image, void **job, int *pid) {
     (void)cwd;
-    int (*prepare)(int, int, void **) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_prepare_indexed_spawn");
-    int (*run)(int, char **, void *, const int *, const char *const *, ptrdiff_t, int) =
-        dlsym(RTLD_DEFAULT, "wasmkit_with_spawn_process_grant");
-    void (*release)(void *) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_release_indexed_spawn");
-    assert(prepare && run && release);
     assert(!strcmp(argv[0], "wasmkit") && !strcmp(argv[1], "alias") && !strcmp(argv[2], "two words") && !argv[3]);
     assert(!strcmp(env[0], "K=V") && !env[1]);
     assert(count == 2 && slots[0].entry.slot == 2 && !strcmp(slots[0].label, "."));
     assert(slots[1].entry.slot == 7 && !(slots[1].entry.flags & FD_CLOEXEC));
-    void *state = NULL;
-    int error = prepare(image, -1, &state);
-    if (error) return error;
-    assert(state);
-    int records[6];
-    const char *labels[2];
-    for (size_t i = 0; i < count; i++) {
-        memcpy(records + 3*i, &slots[i].entry, sizeof slots[i].entry);
-        labels[i] = slots[i].label;
+    struct pending_spawn *pending = calloc(1, sizeof *pending);
+    assert(pending);
+    pending->image = copy_fd(image);
+    pending->directory = copy_fd(directory);
+    for (size_t i = 0; i < 3; i++) {
+        pending->argv[i] = strdup(argv[i]);
+        assert(pending->argv[i]);
     }
-    int *status = malloc(sizeof *status);
-    assert(status);
-    *status = run(3, (char **)argv, state, records, labels, count, directory) << 8;
-    release(state);
-    *job = status;
+    pending->label = strdup(slots[0].label);
+    assert(pending->label && !slots[1].label);
+    for (size_t i = 0; i < count; i++) {
+        pending->records[3*i] = copy_fd(slots[i].entry.fd);
+        pending->records[3*i+1] = slots[i].entry.slot;
+        pending->records[3*i+2] = slots[i].entry.flags;
+    }
+    *job = pending;
     *pid = 42;
     return 0;
 }
@@ -193,12 +201,32 @@ int ashell_worker_submit_indexed_spawn_with_setup(const char *const *argv, const
 }
 
 int ashell_worker_reap_indexed_fork(void *job, int *status) {
-    *status = *(int *)job;
+    struct pending_spawn *pending = job;
+    int (*prepare)(int, int, void **) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_prepare_indexed_spawn");
+    int (*run)(int, char **, void *, const int *, const char *const *, ptrdiff_t, int) =
+        dlsym(RTLD_DEFAULT, "wasmkit_with_spawn_process_grant");
+    void (*release)(void *) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_release_indexed_spawn");
+    assert(prepare && run && release);
+    void *state = NULL;
+    int error = prepare(pending->image, -1, &state);
+    close(pending->image);
+    pending->image = -1;
+    assert(!error && state);
+    const char *labels[] = {pending->label, NULL};
+    *status = run(3, pending->argv, state, pending->records, labels, 2, pending->directory) << 8;
+    release(state);
     return 1;
 }
 
 void ashell_worker_release_indexed_fork(void *job) {
-    free(job);
+    struct pending_spawn *pending = job;
+    if (pending->image >= 0) close(pending->image);
+    close(pending->directory);
+    close(pending->records[0]);
+    close(pending->records[3]);
+    free(pending->label);
+    for (size_t i = 0; i < 3; i++) free(pending->argv[i]);
+    free(pending);
 }
 
 int ashell_scene_open_indexed_preopens(int *cwd, int *root) {

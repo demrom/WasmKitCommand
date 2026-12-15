@@ -21,7 +21,11 @@
       (then (call $exit (i32.const 74))))
     (if (call $fstat (local.get $fd) (i32.const 256)) (then (call $exit (i32.const 75))))
     (if (i64.ne (i64.load (i32.const 136)) (i64.load (i32.const 264))) (then (call $exit (i32.const 76))))
-    (if (i32.ne (i32.load (i32.const 208)) (i32.const 0x81a0)) (then (call $exit (i32.const 77))))
+    ;; Both stat calls must see the actual regular-file mode. The driver
+    ;; checks the native mode for each host mask.
+    (if (i32.ne (i32.load (i32.const 208)) (i32.load (i32.const 336))) (then (call $exit (i32.const 77))))
+    (if (i32.and (i32.ne (i32.load (i32.const 208)) (i32.const 0x81a0))
+                 (i32.ne (i32.load (i32.const 208)) (i32.const 0x8180))) (then (call $exit (i32.const 83))))
     (if (call $ids (i32.const 32)) (then (call $exit (i32.const 78))))
     (if (i32.ne (i32.load (i32.const 340)) (i32.load (i32.const 36))) (then (call $exit (i32.const 79))))
     (if (i32.ne (i32.load (i32.const 344)) (i32.load (i32.const 44))) (then (call $exit (i32.const 80))))
