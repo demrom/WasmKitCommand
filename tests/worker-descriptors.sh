@@ -50,6 +50,7 @@ run_explicit() {
     printf 'C' >"$fixture/cwd/marker"
     printf 'X' >"$fixture/replacement/marker"
     if [[ $1 == spawn ]]; then
+        printf ABAB >"$fixture/input"
         wasm-tools parse "$here/process-spawn-child.wat" -o "$fixture/cwd/child.wasm"
         chmod 700 "$fixture/cwd/child.wasm"
     fi

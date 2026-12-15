@@ -184,6 +184,14 @@ int ashell_worker_submit_indexed_spawn(const char *const *argv, const char *cwd,
     return 0;
 }
 
+int ashell_worker_submit_indexed_spawn_with_setup(const char *const *argv, const char *cwd,
+        const char *const *env, const struct grant_slot *slots, size_t count,
+        int directory, int image, const uint32_t setup[6], void **job, int *pid) {
+    const uint32_t expected[] = {1, 0, 2, 0, 1, 0};
+    assert(setup && !memcmp(setup, expected, sizeof expected));
+    return ashell_worker_submit_indexed_spawn(argv, cwd, env, slots, count, directory, image, job, pid);
+}
+
 int ashell_worker_reap_indexed_fork(void *job, int *status) {
     *status = *(int *)job;
     return 1;

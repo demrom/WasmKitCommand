@@ -795,6 +795,9 @@ private final class AOTWorkerChild {
     typealias Spawn = @convention(c) (UnsafePointer<UnsafePointer<CChar>?>, UnsafePointer<CChar>,
         UnsafePointer<UnsafePointer<CChar>?>, UnsafeRawPointer?, Int, CInt, CInt,
         UnsafeMutablePointer<UnsafeMutableRawPointer?>, UnsafeMutablePointer<CInt>) -> CInt
+    typealias SpawnWithSetup = @convention(c) (UnsafePointer<UnsafePointer<CChar>?>, UnsafePointer<CChar>,
+        UnsafePointer<UnsafePointer<CChar>?>, UnsafeRawPointer?, Int, CInt, CInt, UnsafePointer<UInt32>,
+        UnsafeMutablePointer<UnsafeMutableRawPointer?>, UnsafeMutablePointer<CInt>) -> CInt
     typealias Reap = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<CInt>) -> CInt
     typealias Release = @convention(c) (UnsafeMutableRawPointer) -> Void
     typealias Signal = @convention(c) (UnsafeMutableRawPointer, CInt) -> CInt
@@ -910,9 +913,13 @@ private final class AOTHost {
     // Only the child descriptors and executable cross the broker for spawn.
     // Fork additionally transfers a continuation and the original guest image.
     private func submitIndexed(_ entries: [WASIBridgeToHost.InheritedDescriptor], cwd: CInt?,
-                               arguments: [String], environment: [String], image: CInt, checkpoint: CInt?) throws -> CInt {
+                               arguments: [String], environment: [String], image: CInt, checkpoint: CInt?,
+                               setup: [UInt32]? = nil) throws -> CInt {
         let global = UnsafeMutableRawPointer(bitPattern: -2)
-        let symbol = checkpoint == nil ? "ashell_worker_submit_indexed_spawn" : "ashell_worker_submit_indexed_fork"
+        let symbol: String
+        if checkpoint != nil { symbol = "ashell_worker_submit_indexed_fork" }
+        else if setup != nil { symbol = "ashell_worker_submit_indexed_spawn_with_setup" }
+        else { symbol = "ashell_worker_submit_indexed_spawn" }
         guard let submit = dlsym(global, symbol),
               let reap = dlsym(global, "ashell_worker_reap_indexed_fork"),
               let release = dlsym(global, "ashell_worker_release_indexed_fork") else { throw WASIAbi.Errno.ENOTSUP }
@@ -952,6 +959,12 @@ private final class AOTHost {
                         return unsafeBitCast(submit, to: AOTWorkerChild.Submit.self)(argv, path, envp, slots.baseAddress,
                             entries.count, cwd ?? -1, image, checkpoint, &handle, &pid)
                     }
+                    if let setup {
+                        return setup.withUnsafeBufferPointer { words in
+                            unsafeBitCast(submit, to: AOTWorkerChild.SpawnWithSetup.self)(argv, path, envp,
+                                slots.baseAddress, entries.count, cwd ?? -1, image, words.baseAddress!, &handle, &pid)
+                        }
+                    }
                     return unsafeBitCast(submit, to: AOTWorkerChild.Spawn.self)(argv, path, envp, slots.baseAddress,
                         entries.count, cwd ?? -1, image, &handle, &pid)
                 }
@@ -988,7 +1001,19 @@ private final class AOTHost {
         let argv = try input.vector(args[3], args[4])
         let env = try input.vector(args[5], args[6])
         guard env.allSatisfy({ !$0.hasPrefix("=") && $0.contains("=") }) else { throw WASIAbi.Errno.EINVAL }
-        let actions = try input.actions(args[7], args[8])
+        var actions = try input.actions(args[7], args[8])
+        var setup: [UInt32]?
+        // The SDK appends exactly three records when spawn attributes are present.
+        // Do not interpret group IDs or signal bits as descriptor numbers.
+        if let index = actions.firstIndex(where: { $0.0 == 3 }) {
+            guard actions.count - index == 3, actions[index + 1].0 == 4, actions[index + 2].0 == 5 else {
+                throw WASIAbi.Errno.EINVAL
+            }
+            let (_, kind, group) = actions[index]
+            guard kind <= 2, group <= Int32.max, kind == 1 || group == 0 else { throw WASIAbi.Errno.EINVAL }
+            setup = actions[index...].flatMap { [$0.1, $0.2] }
+            actions.removeLast(3)
+        }
         let pid = try wasi.withProcessExecutable(directory: args[0], path: path) { image in
             try wasi.withExactProcessSnapshot { entries, cwd in
                 var slots = Dictionary(uniqueKeysWithValues: entries.map { ($0.slot, $0) })
@@ -1013,7 +1038,7 @@ private final class AOTHost {
                 let inherited = slots.values.filter { !$0.closeOnExec }.sorted { $0.slot < $1.slot }
                 guard inherited.count <= 256 else { throw WASIAbi.Errno.E2BIG }
                 return try submitIndexed(inherited, cwd: cwd, arguments: ["wasmkit"] + argv, environment: env,
-                                         image: image, checkpoint: nil)
+                                         image: image, checkpoint: nil, setup: setup)
             }
         }
         try write([UInt32(bitPattern: pid)], at: args[9], in: memory)
