@@ -743,7 +743,8 @@ private func processControl(_ operation: UInt32, _ target: UInt32, _ value: UInt
     let scope = UnsafeMutableRawPointer(bitPattern: -2)
     // Simulator hosts load the worker into the same process. Only the
     // registered scene can claim this thread's terminal and process group.
-    if let host = dlsym(scope, "ashell_host_process_control") {
+    // Only the registered worker owns the guest signal mailbox.
+    if operation != 12, let host = dlsym(scope, "ashell_host_process_control") {
         let control = unsafeBitCast(host, to: Control.self)
         let result = control(CInt(bitPattern: operation), CInt(bitPattern: target), CInt(bitPattern: value))
         if result >= 0 { return result }
@@ -1060,6 +1061,16 @@ private final class AOTHost {
         return (bytes, try .init(arguments: arguments, environment: environment))
     }
 
+    func resetExecSignals() throws {
+        // Preparation succeeded. Drain the outgoing image's worker mailbox
+        // before entering the replacement. Native exec resets in the worker.
+        do {
+            _ = try processControl(12, 0, 0)
+        } catch WASIAbi.Errno.ENOTSUP {
+            // Older workers and standalone commands have no mailbox.
+        }
+    }
+
     func commitExec(_ inputs: WASIBridgeToHost.ProcessImageInputs) {
         wasi.commitProcessExec(inputs)
         self.arguments = Array(self.arguments.prefix(1)) + inputs.arguments
@@ -1348,6 +1359,7 @@ private final class AOTHost {
             let signal: CInt
             switch args[1] {
             case 0, 15: signal = CInt(args[1])
+            case 2 where target > 0: signal = SIGINT
             case 18: signal = SIGCONT
             case 19: signal = SIGSTOP
             case 20: signal = SIGTSTP
@@ -1463,6 +1475,7 @@ private final class JSCWASICommand {
                     let module = try parseWasm(bytes: bytes)
                     try module.validateWASICommandShape()
                     let command = try JSCWASICommand(bytes: bytes, module: module, host: host)
+                    try host.resetExecSignals()
                     result.replacement = (command, inputs)
                     return 1
                 } catch let error as WASIAbi.Errno { return -Int32(error.rawValue) }
@@ -2070,8 +2083,9 @@ private final class InterpreterImages {
         guard staged == nil, args[4] > 0 else { throw WASIAbi.Errno.EINVAL }
         let (bytes, inputs) = try host.readExec(args, in: memory)
         let module = try parseWasm(bytes: bytes)
-        staged = (try prepare(module, source: usesIndexedFork(module) ? bytes : nil, continuation: nil, replacement: true),
-                  inputs)
+        let next = try prepare(module, source: usesIndexedFork(module) ? bytes : nil, continuation: nil, replacement: true)
+        try host.resetExecSignals()
+        staged = (next, inputs)
     }
 
     func run(_ first: Prepared) throws -> UInt32 {

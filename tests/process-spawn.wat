@@ -1,6 +1,7 @@
 (module
   (import "ashell_v1" "process_spawn_at"
     (func $spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "ashell_v1" "process_kill" (func $kill (param i32 i32) (result i32)))
   (import "ashell_v1" "process_wait" (func $wait (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
@@ -29,8 +30,12 @@
     (if (call $run (i32.const 10) (local.get $count)) (then (call $exit (i32.const 92))))
     (local.set $pid (i32.load (i32.const 168)))
     (if (i32.le_s (local.get $pid) (i32.const 0)) (then (call $exit (i32.const 93))))
+    ;; Directed INT must reach the owned worker, never an arbitrary host PID.
+    (if (call $kill (local.get $pid) (i32.const 2)) (then (call $exit (i32.const 101))))
     (if (i32.ne (call $wait (local.get $pid) (i32.const 0) (i32.const 172)) (local.get $pid))
       (then (call $exit (i32.const 94))))
+    (if (i32.ne (call $kill (local.get $pid) (i32.const 2)) (i32.const -71))
+      (then (call $exit (i32.const 102))))
     (if (i32.ne (i32.load (i32.const 172)) (i32.const 5888)) (then (call $exit (i32.const 95))))
     ;; Closing slot 9 in the child must leave the parent able to read the next byte.
     (i32.store (i32.const 192) (i32.const 0))

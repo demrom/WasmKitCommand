@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -154,7 +155,7 @@ struct grant_slot {
 
 // Own the submitted inputs until wait, after all borrowed Swift buffers expire.
 struct pending_spawn {
-    int image, directory, records[6];
+    int image, directory, records[6], interrupted;
     char *argv[4], *label, *environment;
 };
 
@@ -237,12 +238,20 @@ int ashell_worker_submit_indexed_fork(const char *const *argv, const char *cwd,
     return 0;
 }
 
+int ashell_worker_signal_indexed_fork(void *job, int number) {
+    struct pending_spawn *pending = job;
+    if (number != SIGINT) return ENOTSUP;
+    pending->interrupted = 1;
+    return 0;
+}
+
 int ashell_worker_reap_indexed_fork(void *job, int *status) {
     if (job == &fork_status[0] || job == &fork_status[1]) {
         *status = *(int *)job;
         return 1;
     }
     struct pending_spawn *pending = job;
+    assert(pending->interrupted);
     int (*prepare)(int, int, void **) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_prepare_indexed_spawn");
     int (*run)(int, char **, void *, const int *, const char *const *, ptrdiff_t, int) =
         dlsym(RTLD_DEFAULT, "wasmkit_with_spawn_process_grant");
@@ -294,7 +303,30 @@ int ashell_scene_open_indexed_preopens(int *cwd, int *root) {
     return error;
 }
 
+// A worker can receive an interrupt between polls and during an exec lookup.
+int ashell_worker_process_control(int operation, int target, int value) {
+    static int interest, pending;
+    if (operation != 12) return -ENOTSUP;
+    if (target || value < 0 || value > 3) return -EINVAL;
+    // Reject the first unsubscribe without consuming the caller's signal.
+    static int rejected;
+    if (interest && !value && !rejected) {
+        rejected = 1;
+        return -EINVAL;
+    }
+    // A directed INT just before the new image's first poll must be
+    // rejected unless the previous subscription leaked across exec.
+    if (interest & 1) pending |= 1;
+    int delivered = pending;
+    pending = 0;
+    interest = value;
+    if (interest & 1) pending |= 1;
+    return delivered;
+}
+
 int ashell_host_process_control(int operation, int target, int value) {
+    // A scene sharing the process must never consume the worker's poll.
+    if (operation == 12) return -EINVAL;
     static int mask = 0022;
     if (operation == 0) return getpid();
     if (operation != 7) return -ENOTSUP;

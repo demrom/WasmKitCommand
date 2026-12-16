@@ -88,6 +88,11 @@ if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
     }
     check_creation 022 750 640
     check_creation 077 700 600
+    mkdir -p "$out/reset/cwd"
+    wasm-tools parse "$here/process-exec-reset.wat" -o "$out/reset.wasm"
+    wasm-tools parse "$here/process-exec-next.wat" -o "$out/reset/cwd/next.wasm"
+    chmod 700 "$out/reset/cwd/next.wasm"
+    run_explicit reset "$out/reset.wasm"
     wasm-tools parse "$here/process-spawn.wat" -o "$out/spawn.wasm"
     K=parent run_explicit spawn "$out/spawn.wasm"
     wasm-tools parse "$here/process-permissions.wat" -o "$out/permissions.wasm"
