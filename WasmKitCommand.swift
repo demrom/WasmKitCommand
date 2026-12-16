@@ -901,6 +901,7 @@ private final class AOTHost {
     var environment: [String]
     let preview1: [String: WASIHostFunction<AOTMemory>]
     var children: [CInt: AOTWorkerChild] = [:]
+    private var subscribedToSignals = false
 
     init(wasi: WASIBridgeToHost, fork: IndexedWasmKitFork?, arguments: [String], environment: [String]) {
         self.wasi = wasi
@@ -1061,14 +1062,17 @@ private final class AOTHost {
         return (bytes, try .init(arguments: arguments, environment: environment))
     }
 
+    func guestProcessControl(_ operation: UInt32, _ target: UInt32, _ value: UInt32) throws -> CInt {
+        let result = try processControl(operation, target, value)
+        if operation == 12 { subscribedToSignals = value != 0 }
+        return result
+    }
+
     func resetExecSignals() throws {
-        // Preparation succeeded. Drain the outgoing image's worker mailbox
-        // before entering the replacement. Native exec resets in the worker.
-        do {
-            _ = try processControl(12, 0, 0)
-        } catch WASIAbi.Errno.ENOTSUP {
-            // Older workers and standalone commands have no mailbox.
-        }
+        // Older brokers reject operation 12 with EINVAL. Only a successful
+        // subscription needs draining, and a failed reset must abort exec.
+        guard subscribedToSignals else { return }
+        _ = try guestProcessControl(12, 0, 0)
     }
 
     func commitExec(_ inputs: WASIBridgeToHost.ProcessImageInputs) {
@@ -1382,7 +1386,7 @@ private final class AOTHost {
             guard result == 0 else { throw aotErrno(result) }
             return 0
         case ("process_control", 3):
-            return try processControl(args[0], args[1], args[2])
+            return try guestProcessControl(args[0], args[1], args[2])
         default: throw WASIAbi.Errno.ENOTSUP
         }
     }
@@ -1943,11 +1947,11 @@ private func linkInterpreterDescriptors(to imports: inout Imports, store: Store,
     }
 }
 
-private func linkProcessControl(to imports: inout Imports, store: Store) {
+private func linkProcessControl(to imports: inout Imports, store: Store, host: AOTHost) {
     imports.define(module: "ashell_v1", name: "process_control",
         Function(store: store, parameters: [.i32, .i32, .i32], results: [.i32]) { _, args in
             do {
-                let result = try processControl(args[0].i32, args[1].i32, args[2].i32)
+                let result = try host.guestProcessControl(args[0].i32, args[1].i32, args[2].i32)
                 return [.i32(UInt32(bitPattern: result))]
             } catch let error as WASIAbi.Errno {
                 return [.i32(UInt32(bitPattern: -Int32(error.rawValue)))]
@@ -2043,7 +2047,7 @@ private final class InterpreterImages {
         var imports = Imports()
         wasi.link(to: &imports, store: store)
         linkInterpreterDescriptors(to: &imports, store: store, host: host)
-        linkProcessControl(to: &imports, store: store)
+        linkProcessControl(to: &imports, store: store, host: host)
         linkProcessDirectory(to: &imports, store: store, exactWASI: exact ? wasi : nil)
         linkProcessTerminal(to: &imports, store: store, wasi: wasi)
         if exact { linkExactProcessRestrictions(to: &imports, store: store) }

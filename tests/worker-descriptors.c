@@ -307,6 +307,7 @@ int ashell_scene_open_indexed_preopens(int *cwd, int *root) {
 int ashell_worker_process_control(int operation, int target, int value) {
     static int interest, pending;
     if (operation != 12) return -ENOTSUP;
+    if (getenv("TEST_LEGACY_WORKER")) return -EINVAL;
     if (target || value < 0 || value > 3) return -EINVAL;
     // Reject the first unsubscribe without consuming the caller's signal.
     static int rejected;
