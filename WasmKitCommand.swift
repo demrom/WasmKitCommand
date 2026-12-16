@@ -4,12 +4,13 @@
 //
 //  Created by Nicolas Holzschuch on 02/07/2026.
 //
-@_spi(WASIPlatform) internal import WasmKit
+@_spi(WASIPlatform) @_spi(OnlyForCLI) internal import WasmKit
 internal import WasmKitWASI
 @_spi(WASIPlatform) internal import WASI
 internal import WAT
 import CryptoKit
 import Foundation
+import JavaScriptCore
 internal import SystemPackage
 import ios_system
 
@@ -154,11 +155,13 @@ private final class WorkerDescriptors {
             let cleanup = Unmanaged<WorkerDescriptors>.fromOpaque(pointer).takeRetainedValue()
             for descriptor in cleanup.processFiles.reversed() { _ = close(descriptor) }
             for bridge in cleanup.bridges.reversed() { try? bridge.close() }
+            cleanup.releaseSceneInput?()
         }
         return error == 0 ? key : nil
     }()
 
     private var bridges: [WASIBridgeToHost] = []
+    private var releaseSceneInput: (() -> Void)?
     private var processFiles: [CInt] = []
 
     static func withProcessFileDescriptor<Result>(
@@ -201,6 +204,19 @@ private final class WorkerDescriptors {
         return try body()
     }
 
+    private static func claimSceneInput(global: UnsafeMutableRawPointer?) throws -> WorkerDescriptors? {
+        typealias Claim = @convention(c) (CInt) -> UnsafeMutableRawPointer?
+        typealias Release = @convention(c) (UnsafeMutableRawPointer) -> Void
+        guard let input = thread_stdin,
+              let claim = dlsym(global, "ashell_scene_claim_wasm_input"),
+              let release = dlsym(global, "ashell_scene_release_wasm_input") else { return nil }
+        let cleanup = try cleanupForCurrentThread()
+        guard cleanup.releaseSceneInput == nil,
+              let token = unsafeBitCast(claim, to: Claim.self)(fileno(input)) else { return nil }
+        cleanup.releaseSceneInput = { unsafeBitCast(release, to: Release.self)(token) }
+        return cleanup
+    }
+
     private enum Defaults {
         case legacy, streams, exact
     }
@@ -209,8 +225,38 @@ private final class WorkerDescriptors {
 
     static func run<Result>(
         arguments: [String], environment: [String: String], exact: ExactGrant? = nil,
-        _ body: (WASIBridgeToHost, Bool) throws -> Result
+        indexedSceneRoot: Bool = false, _ body: (WASIBridgeToHost, Bool) throws -> Result
     ) throws -> Result {
+        if indexedSceneRoot && exact == nil {
+            typealias OpenPreopens = @convention(c) (UnsafeMutablePointer<CInt>, UnsafeMutablePointer<CInt>) -> CInt
+            let global = UnsafeMutableRawPointer(bitPattern: -2)
+            if let symbol = dlsym(global, "ashell_scene_open_indexed_preopens") {
+                var cwd: CInt = -1
+                var root: CInt = -1
+                let error = unsafeBitCast(symbol, to: OpenPreopens.self)(&cwd, &root)
+                guard error == 0 else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+                var entries: [WASIBridgeToHost.InheritedDescriptor] = []
+                for (slot, stream) in [thread_stdin, thread_stdout, thread_stderr].enumerated() {
+                    if let stream, fileno(stream) >= 0 {
+                        entries.append(.init(descriptor: fileno(stream), slot: UInt32(slot), closeOnExec: false))
+                    }
+                }
+                entries.append(.init(descriptor: cwd, slot: 3, closeOnExec: false, kind: .directory(preopen: ".")))
+                entries.append(.init(descriptor: root, slot: 4, closeOnExec: false, kind: .directory(preopen: "/")))
+                defer { close(root); close(cwd) }
+                let cleanup = try withoutCancellation {
+                    try claimSceneInput(global: global)
+                }
+                defer {
+                    withoutCancellation {
+                        let release = cleanup?.releaseSceneInput
+                        cleanup?.releaseSceneInput = nil
+                        release?()
+                    }
+                }
+                return try run(arguments: arguments, environment: environment, exact: (entries, cwd), body)
+            }
+        }
         func make(_ defaults: Defaults) throws -> WASIBridgeToHost {
             let host = WASIBridgeToHost.FileSystemOptions.host()
             if defaults == .exact {
@@ -380,7 +426,7 @@ private func readHeldProcessFile(_ descriptor: CInt, limit: Int = 64 * 1024 * 10
 // Keep the decoded state rather than the borrowed descriptors. Changing the
 // backing files after admission must not change what the worker resumes.
 private final class IndexedWasmKitFork {
-    let bytes: [UInt8]
+    let javaScriptImage: [UInt8]?
     let module: Module
     let digest: [UInt8]
     let snapshot: ForkStoreSnapshot
@@ -388,13 +434,15 @@ private final class IndexedWasmKitFork {
     let length: UInt32
     let stack: UInt32
 
-    init(image: CInt, continuation: CInt, aotDigest: UnsafeBufferPointer<UInt8>? = nil) throws {
-        bytes = try readHeldProcessFile(image)
+    init(image: CInt, continuation: CInt, aotDigest: UnsafeBufferPointer<UInt8>? = nil,
+         javaScript: Bool = false) throws {
+        let bytes = try readHeldProcessFile(image)
+        javaScriptImage = javaScript ? bytes : nil
         digest = Array(SHA256.hash(data: bytes))
         if let aotDigest, !digest.elementsEqual(aotDigest) { throw POSIXError(.ENOEXEC) }
         module = try parseWasm(bytes: bytes)
         let envelope = try readHeldProcessFile(continuation, limit: 16 + ForkStoreSnapshot.maximumWireSize)
-        let magic = aotDigest == nil ? "ASW1" : "ASA1"
+        let magic = javaScript ? "ASJ1" : (aotDigest == nil ? "ASW1" : "ASA1")
         guard envelope.count >= 16, envelope.prefix(4).elementsEqual(magic.utf8) else { throw POSIXError(.ENOEXEC) }
         func frame(_ offset: Int) -> UInt32 {
             envelope.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
@@ -418,6 +466,101 @@ private final class IndexedWasmKitFork {
         guard let stackPointer = instance.exports[global: "__stack_pointer"] else { throw POSIXError(.ENOEXEC) }
         try stackPointer.assign(.i32(stack))
         return instance
+    }
+}
+
+private final class InterpreterParentFork {
+    private struct Frame {
+        let data: UInt32
+        let length: UInt32
+        let stack: UInt32
+    }
+
+    private let image: [UInt8]
+    private let digest: [UInt8]
+    private let host: AOTHost
+    private var pending: Frame?
+    private var result: CInt?
+
+    init(image: [UInt8], host: AOTHost) {
+        self.image = image
+        digest = Array(SHA256.hash(data: Data(image)))
+        self.host = host
+    }
+
+    func link(to imports: inout Imports, store: Store) {
+        imports.define(module: "ashell_v1", name: "process_fork",
+            Function(store: store, parameters: [.i32, .i32], results: [.i32]) { caller, args in
+                let result = try self.capture(caller, data: args[0].i32, length: args[1].i32)
+                return [.i32(UInt32(bitPattern: result))]
+            })
+    }
+
+    private func capture(_ caller: borrowing Caller, data: UInt32, length: UInt32) throws -> CInt {
+        guard let exports = caller.instance?.exports,
+              let memory = exports[memory: "memory"], exports[memory: "__ashell_fork_v1_memory"] != nil,
+              let state = exports[function: "asyncify_get_state"],
+              let stack = exports[global: "__stack_pointer"] else { return -58 }
+        if let result {
+            guard let pending, pending.data == data, pending.length == length,
+                  try state.invoke() == [.i32(2)], let stop = exports[function: "asyncify_stop_rewind"] else {
+                throw POSIXError(.ENOEXEC)
+            }
+            try stop.invoke()
+            self.pending = nil
+            self.result = nil
+            return result
+        }
+        // Rewind needs a writable i32 stack pointer. Check before submitting
+        // a child, even if a guest exports a malformed fork profile.
+        guard case .i32(let savedStack) = stack.value else { return -28 }
+        do { try stack.assign(.i32(savedStack)) }
+        catch { return -28 }
+        let frameEnd = UInt64(data) + UInt64(length)
+        guard pending == nil, data > 0, data % 4 == 0, (8...65544).contains(length),
+              frameEnd <= UInt64(memory.byteCount), frameEnd <= UInt64(UInt32.max), savedStack <= memory.byteCount,
+              try state.invoke() == [.i32(0)], let unwind = exports[function: "asyncify_start_unwind"] else { return -28 }
+        try memory.withUnsafeMutableBufferPointer(offset: UInt(data), count: 8) {
+            $0.storeBytes(of: (data + 8).littleEndian, as: UInt32.self)
+            $0.storeBytes(of: UInt32(frameEnd).littleEndian, toByteOffset: 4, as: UInt32.self)
+        }
+        pending = Frame(data: data, length: length, stack: savedStack)
+        try unwind.invoke([.i32(data)])
+        return 0
+    }
+
+    func run(_ instance: Instance) throws -> UInt32 {
+        var status = try host.wasi.start(instance)
+        while let frame = pending {
+            let exports = instance.exports
+            guard result == nil, let state = exports[function: "asyncify_get_state"],
+                  try state.invoke() == [.i32(1)], let stop = exports[function: "asyncify_stop_unwind"],
+                  let rewind = exports[function: "asyncify_start_rewind"],
+                  let stack = exports[global: "__stack_pointer"] else { throw POSIXError(.ENOEXEC) }
+            try stop.invoke()
+            do {
+                let snapshot = try instance.captureIndexedForkStore(imageSHA256: digest)
+                try snapshot.validateAsyncifyRewind(data: frame.data, length: frame.length, stackPointer: frame.stack)
+                var bytes = Array("ASW1".utf8)
+                for word in [frame.data, frame.length, frame.stack] {
+                    var little = word.littleEndian
+                    withUnsafeBytes(of: &little) { bytes.append(contentsOf: $0) }
+                }
+                bytes += snapshot.encode()
+                result = try image.withUnsafeBytes { image in
+                    try bytes.withUnsafeBytes { snapshot in try host.submit(image: image, checkpoint: snapshot) }
+                }
+            } catch let error as WASIAbi.Errno {
+                result = -CInt(error.rawValue)
+            } catch {
+                result = -58
+            }
+            try stack.assign(.i32(frame.stack))
+            try rewind.invoke([.i32(frame.data)])
+            status = try host.wasi.start(instance)
+            guard result == nil else { throw POSIXError(.ENOEXEC) }
+        }
+        return status
     }
 }
 
@@ -526,77 +669,9 @@ private final class ProcessBridge {
         }
     }
 
-    private func writeStatus(_ status: CInt, to output: UInt32, in memory: Memory?) throws {
-        guard let memory else { throw WASIAbi.Errno.EFAULT }
-        var value = status.littleEndian
-        try memory.withUnsafeMutableBufferPointer(offset: UInt(output), count: 4) { target in
-            withUnsafeBytes(of: &value) { target.copyMemory(from: $0) }
-        }
-    }
-
-    private func fork(_ instance: Instance, data: UInt32, length: UInt32) throws -> CInt {
-        let exports = instance.exports
-        if let (saved, result) = rewindResult {
-            guard data == saved.data, length == saved.length,
-                  try exports[function: "asyncify_get_state"]?.invoke() == [.i32(2)],
-                  let stop = exports[function: "asyncify_stop_rewind"] else { throw POSIXError(.ENOEXEC) }
-            try stop.invoke()
-            rewindResult = nil
-            return result
-        }
-        guard image != nil, capture == nil, let memory = exports[memory: "memory"], !memory.type.shared,
-              let global = exports[global: "__stack_pointer"], case .i32(let stack) = global.value,
-              let unwind = exports[function: "asyncify_start_unwind"],
-              let state = exports[function: "asyncify_get_state"],
-              exports[function: "asyncify_stop_unwind"] != nil,
-              exports[function: "asyncify_start_rewind"] != nil,
-              exports[function: "asyncify_stop_rewind"] != nil else { return -58 }
-        guard memory.byteCount <= 32 * 1024 * 1024 else { return -48 }
-        guard data != 0, data % 4 == 0, length >= 8, UInt64(data) + UInt64(length) <= UInt64(memory.byteCount),
-              try state.invoke() == [.i32(0)] else { return -28 }
-        try memory.withUnsafeMutableBufferPointer(offset: UInt(data), count: 8) { bytes in
-            bytes.storeBytes(of: (data + 8).littleEndian, as: UInt32.self)
-            bytes.storeBytes(of: (data + length).littleEndian, toByteOffset: 4, as: UInt32.self)
-        }
-        capture = Capture(data: data, length: length, stack: stack)
-        try unwind.invoke([.i32(data)])
-        return 0 // Asyncified code unwinds before observing the result.
-    }
-
-    func run(_ instance: Instance, wasi: WASIBridgeToHost, restored fork: IndexedWasmKitFork?) throws -> UInt32 {
-        // The indexed profile moves the start section to an explicit export.
-        // Restoring the snapshot must not run its initializer again.
-        if fork == nil && image != nil { try instance.exports[function: "__ashell_fork_v1_start"]?.invoke() }
-        running = true
-        defer { running = false }
-        var status: UInt32
-        if let fork {
-            let saved = Capture(data: fork.data, length: fork.length, stack: fork.stack)
-            status = try rewind(instance, saved: saved, result: 0, wasi: wasi)
-        } else {
-            status = try wasi.start(instance)
-        }
-        while let saved = capture {
-            let exports = instance.exports
-            guard try exports[function: "asyncify_get_state"]?.invoke() == [.i32(1)],
-                  let stop = exports[function: "asyncify_stop_unwind"] else { throw POSIXError(.ENOEXEC) }
-            try stop.invoke()
-            let result: CInt
-            do { result = try submit(instance, saved: saved, wasi: wasi) }
-            catch let error as WASIAbi.Errno { result = -CInt(error.rawValue) }
-            catch { result = -CInt(WASIAbi.Errno.EIO.rawValue) }
-            capture = nil
-            status = try rewind(instance, saved: saved, result: result, wasi: wasi)
-        }
-        return status
-    }
-
-    private func rewind(_ instance: Instance, saved: Capture, result: CInt, wasi: WASIBridgeToHost) throws -> UInt32 {
-        guard let start = instance.exports[function: "asyncify_start_rewind"],
-              let stack = instance.exports[global: "__stack_pointer"] else { throw POSIXError(.ENOEXEC) }
-        try stack.assign(.i32(saved.stack))
-        rewindResult = (saved, result)
-        try start.invoke([.i32(saved.data)])
+    func resume(_ instance: Instance, wasi: WASIBridgeToHost) throws -> UInt32 {
+        guard let rewind = instance.exports[function: "asyncify_start_rewind"] else { throw POSIXError(.ENOEXEC) }
+        try rewind.invoke([.i32(fork.data)])
         let status = try wasi.start(instance)
         guard rewindResult == nil else { throw POSIXError(.ENOEXEC) }
         return status
@@ -630,15 +705,9 @@ public func ashell_wasmkit_prepare_indexed_fork(_ image: CInt, _ continuation: C
         let fork = try IndexedWasmKitFork(image: image, continuation: continuation)
         let wasi = try WASIBridgeToHost(args: [], environment: [:], fileSystem: .host())
         try wasi.runAndClose { bridge in
-            let store = Store(engine: Engine())
-            var imports = Imports()
-            bridge.link(to: &imports, store: store)
-            linkExactProcessRestrictions(to: &imports, store: store)
-            let tty = TTYBridge()
-            tty.link(to: &imports, store: store, allowHostTTY: false)
-            tty.linkProcessTTY(to: &imports, store: store, wasi: bridge)
-            ProcessBridge().link(to: &imports, store: store)
-            _ = try fork.restore(store: store, imports: imports)
+            let host = AOTHost(wasi: bridge, fork: fork, arguments: [], environment: [])
+            let runner = InterpreterImages(host: host, tty: TTYBridge(), exact: true, allowHostTTY: false)
+            _ = try runner.prepare(fork.module, source: nil, continuation: fork, replacement: false)
         }
         output.pointee = Unmanaged.passRetained(fork).toOpaque()
         return 0
@@ -687,6 +756,67 @@ private struct AOTMemory: GuestMemory {
     }
 }
 
+private func changeProcessDirectory(_ wasi: WASIBridgeToHost, _ memory: some GuestMemory,
+                                    slot: UInt32, offset: UInt32, length: UInt32) throws {
+    guard length != 0 else { throw WASIAbi.Errno.ENOENT }
+    guard length < PATH_MAX else { throw WASIAbi.Errno.ENAMETOOLONG }
+    let path: String
+    do {
+        path = try memory.withUnsafeMutableBufferPointer(offset: UInt(offset), count: Int(length)) { bytes in
+            guard let path = String(bytes: bytes, encoding: .utf8) else { throw WASIAbi.Errno.EILSEQ }
+            return path
+        }
+    } catch is Trap {
+        throw WASIAbi.Errno.EFAULT
+    }
+    try wasi.changeProcessDirectory(directory: slot, path: path)
+}
+
+private func processTerminal(_ wasi: WASIBridgeToHost, _ memory: some GuestMemory,
+                             operation: UInt32, slot: UInt32, value: UInt32, pointer: UInt32) throws -> Int32 {
+    guard operation <= 3 else { throw WASIAbi.Errno.EINVAL }
+    typealias Control = @convention(c) (CInt, CInt, CInt, UnsafeMutableRawPointer?) -> CInt
+    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ashell_process_tty_v1") else {
+        throw WASIAbi.Errno.ENOTSUP
+    }
+    let control = unsafeBitCast(symbol, to: Control.self)
+    let result = try WorkerDescriptors.withoutCancellation {
+        let fd = try wasi.duplicateProcessFile(at: slot)
+        defer { close(fd) }
+        if operation >= 2 { return control(fd, CInt(operation), CInt(bitPattern: value), nil) }
+        guard pointer != 0 else { throw WASIAbi.Errno.EFAULT }
+        do {
+            return try memory.withUnsafeMutableBufferPointer(offset: UInt(pointer), count: 44) {
+                control(fd, CInt(operation), CInt(bitPattern: value), $0.baseAddress)
+            }
+        } catch is Trap {
+            throw WASIAbi.Errno.EFAULT
+        }
+    }
+    guard result >= 0 else { throw aotErrno(-result) }
+    return result
+}
+
+private func processControl(_ operation: UInt32, _ target: UInt32, _ value: UInt32) throws -> CInt {
+    typealias Control = @convention(c) (CInt, CInt, CInt) -> CInt
+    let scope = UnsafeMutableRawPointer(bitPattern: -2)
+    // Simulator hosts load the worker into the same process. Only the
+    // registered scene can claim this thread's terminal and process group.
+    if let host = dlsym(scope, "ashell_host_process_control") {
+        let control = unsafeBitCast(host, to: Control.self)
+        let result = control(CInt(bitPattern: operation), CInt(bitPattern: target), CInt(bitPattern: value))
+        if result >= 0 { return result }
+        guard result == -ENOTSUP else { throw aotErrno(-result) }
+    }
+    guard let worker = dlsym(scope, "ashell_worker_process_control") else {
+        throw WASIAbi.Errno.ENOTSUP
+    }
+    let control = unsafeBitCast(worker, to: Control.self)
+    let result = control(CInt(bitPattern: operation), CInt(bitPattern: target), CInt(bitPattern: value))
+    guard result >= 0 else { throw aotErrno(-result) }
+    return result
+}
+
 // Darwin errno values are not the WASI ABI. Errors thrown by WASI already use WASI values.
 private func aotErrno(_ error: CInt) -> WASIAbi.Errno {
     switch error {
@@ -707,6 +837,7 @@ private func aotErrno(_ error: CInt) -> WASIAbi.Errno {
     case ENOSPC: return .ENOSPC
     case ENOTDIR: return .ENOTDIR
     case ENOTSUP: return .ENOTSUP
+    case ENOTTY: return .ENOTTY
     case EPERM: return .EPERM
     case EPIPE: return .EPIPE
     default: return .EIO
@@ -719,12 +850,18 @@ private final class AOTWorkerChild {
         UnsafeMutablePointer<UnsafeMutableRawPointer?>, UnsafeMutablePointer<CInt>) -> CInt
     typealias Reap = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<CInt>) -> CInt
     typealias Release = @convention(c) (UnsafeMutableRawPointer) -> Void
+    typealias Signal = @convention(c) (UnsafeMutableRawPointer, CInt) -> CInt
+    typealias JobEvent = @convention(c) (UnsafeMutableRawPointer, CInt) -> CInt
+    let signal: Signal?
+    let jobEvent: JobEvent?
     let handle: UnsafeMutableRawPointer
     let reap: Reap
     let release: Release
     var waitStatus: CInt?
 
-    init(handle: UnsafeMutableRawPointer, reap: Reap, release: Release) {
+    init(handle: UnsafeMutableRawPointer, reap: Reap, release: Release, signal: Signal? = nil, jobEvent: JobEvent? = nil) {
+        self.signal = signal
+        self.jobEvent = jobEvent
         self.handle = handle
         self.reap = reap
         self.release = release
@@ -770,8 +907,47 @@ private func withHeldAOTBytes<T>(_ bytes: UnsafeRawBufferPointer, _ body: (CInt)
     return try body(fd)
 }
 
-private final class IndexedWorkerChildren {
-    var receipts: [CInt: AOTWorkerChild] = [:]
+private struct ProcessInput<M: GuestMemory> {
+    let memory: M
+
+    func string(_ address: UInt32, _ count: UInt32) throws -> String {
+        guard count <= 256 * 1024 else { throw WASIAbi.Errno.E2BIG }
+        return try memory.withUnsafeMutableBufferPointer(offset: UInt(address), count: Int(count)) { bytes in
+            guard !bytes.contains(0) else { throw WASIAbi.Errno.EINVAL }
+            guard let value = String(bytes: bytes, encoding: .utf8) else { throw WASIAbi.Errno.EILSEQ }
+            return value
+        }
+    }
+    func vector(_ address: UInt32, _ count: UInt32) throws -> [String] {
+        guard count <= 4096 else { throw WASIAbi.Errno.E2BIG }
+        let entries = try memory.withUnsafeMutableBufferPointer(offset: UInt(address), count: Int(count) * 8) { bytes in
+            (0..<Int(count)).map { index in
+                (UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: index * 8, as: UInt32.self)),
+                 UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: index * 8 + 4, as: UInt32.self)))
+            }
+        }
+        guard entries.reduce(0, { $0 + UInt64($1.1) }) <= 256 * 1024 else { throw WASIAbi.Errno.E2BIG }
+        return try entries.map { try string($0.0, $0.1) }
+    }
+}
+
+private struct NativeExecReady: Error {}
+
+private final class AOTHost {
+    let wasi: WASIBridgeToHost
+    let fork: IndexedWasmKitFork?
+    var arguments: [String]
+    var environment: [String]
+    let preview1: [String: WASIHostFunction<AOTMemory>]
+    var children: [CInt: AOTWorkerChild] = [:]
+
+    init(wasi: WASIBridgeToHost, fork: IndexedWasmKitFork?, arguments: [String], environment: [String]) {
+        self.wasi = wasi
+        self.fork = fork
+        self.arguments = arguments
+        self.environment = environment
+        preview1 = wasi.wasiHostModules(AOTMemory.self)["wasi_snapshot_preview1"]?.functions ?? [:]
+    }
 
     func submit(wasi: WASIBridgeToHost, arguments: [String], environment: [String],
                 image: UnsafeRawBufferPointer, checkpoint: UnsafeRawBufferPointer) throws -> CInt {
@@ -779,6 +955,7 @@ private final class IndexedWorkerChildren {
         guard let submit = dlsym(global, "ashell_worker_submit_indexed_fork"),
               let reap = dlsym(global, "ashell_worker_reap_indexed_fork"),
               let release = dlsym(global, "ashell_worker_release_indexed_fork") else { throw WASIAbi.Errno.ENOTSUP }
+        let jobEvent = dlsym(global, "ashell_worker_wait_indexed_job_event").map { unsafeBitCast($0, to: AOTWorkerChild.JobEvent.self) }
         return try WorkerDescriptors.withoutCancellation {
             try wasi.withExactProcessSnapshot { entries, cwd in
                 // ashell_process_grant_slot: three 32-bit C ints then an aligned C pointer.
@@ -821,7 +998,7 @@ private final class IndexedWorkerChildren {
                                     throw result == 0 ? WASIAbi.Errno.EIO : aotErrno(result)
                                 }
                                 let child = AOTWorkerChild(handle: handle, reap: unsafeBitCast(reap, to: AOTWorkerChild.Reap.self),
-                                    release: unsafeBitCast(release, to: AOTWorkerChild.Release.self))
+                                    release: unsafeBitCast(release, to: AOTWorkerChild.Release.self), jobEvent: jobEvent)
                                 // The app publishes a positive, reserved PID only after commit.
                                 // A retained receipt keeps that ID live until it is reaped or released.
                                 guard pid > 0, receipts[pid] == nil else { throw WASIAbi.Errno.EIO }
@@ -835,39 +1012,159 @@ private final class IndexedWorkerChildren {
         }
     }
 
-}
-
-private final class AOTHost {
-    let wasi: WASIBridgeToHost
-    let fork: IndexedWasmKitFork?
-    let arguments: [String]
-    let environment: [String]
-    let hasCwd: Bool
-    let preview1: [String: WASIHostFunction<AOTMemory>]
-    private let workerChildren = IndexedWorkerChildren()
-    private var children: [CInt: AOTWorkerChild] {
-        get { workerChildren.receipts }
-        set { workerChildren.receipts = newValue }
+    func readExec(_ args: [UInt32], in memory: some GuestMemory) throws -> ([UInt8], WASIBridgeToHost.ProcessImageInputs) {
+        guard args[4] > 0 else { throw WASIAbi.Errno.EINVAL }
+        let input = ProcessInput(memory: memory)
+        let path = try input.string(args[1], args[2])
+        let arguments = try input.vector(args[3], args[4])
+        let environment = try input.vector(args[5], args[6])
+        guard environment.allSatisfy({ !$0.hasPrefix("=") && $0.contains("=") }) else { throw WASIAbi.Errno.EINVAL }
+        let bytes = try wasi.withProcessExecutable(directory: args[0], path: path) { fd in
+            do { return try readHeldProcessFile(fd, limit: 32 * 1024 * 1024) }
+            catch let error as POSIXError { throw aotErrno(error.code.rawValue) }
+        }
+        return (bytes, try .init(arguments: arguments, environment: environment))
     }
 
-    init(wasi: WASIBridgeToHost, fork: IndexedWasmKitFork?, arguments: [String], environment: [String], hasCwd: Bool) {
-        self.wasi = wasi
-        self.fork = fork
-        self.arguments = arguments
-        self.environment = environment
-        self.hasCwd = hasCwd
-        preview1 = wasi.wasiHostModules(AOTMemory.self)["wasi_snapshot_preview1"]?.functions ?? [:]
+    func commitExec(_ inputs: WASIBridgeToHost.ProcessImageInputs) {
+        wasi.commitProcessExec(inputs)
+        self.arguments = Array(self.arguments.prefix(1)) + inputs.arguments
+        self.environment = inputs.environment
     }
 
-    func submit(image: UnsafeRawBufferPointer, checkpoint: UnsafeRawBufferPointer) throws -> CInt {
-        try workerChildren.submit(wasi: wasi, arguments: arguments, environment: environment,
-                                  image: image, checkpoint: checkpoint)
+    private func nativeStream(_ entry: WASIBridgeToHost.InheritedDescriptor, slot: UInt32) throws -> CInt {
+        let needed: FileAccessMode = slot == 0 ? .read : .write
+        guard let access = entry.guestAccess, access.contains(needed) else { throw WASIAbi.Errno.EBADF }
+        // Native code gets the descriptor itself. A duplicate cannot narrow
+        // an O_RDWR backing file to the rights of a restricted guest slot.
+        let flags = fcntl(entry.descriptor, F_GETFL)
+        guard flags >= 0 else { throw aotErrno(errno) }
+        if flags & O_ACCMODE == O_RDWR && access != [.read, .write] { throw WASIAbi.Errno.EBADF }
+        return entry.descriptor
     }
 
-    func wait(_ selector: CInt, _ flags: UInt32, _ address: UInt32, in memory: AOTMemory) throws -> CInt {
-        guard flags <= 2 else { throw WASIAbi.Errno.EINVAL }
+    // The worker takes its own copies before the guest unwinds. Its root
+    // returns to ios_system to enter the replacement on the existing PID.
+    private func stageNativeExec(_ path: String, _ argv: [String], _ env: [String]) throws {
+        typealias Stage = @convention(c) (UnsafePointer<CChar>, UnsafePointer<UnsafePointer<CChar>?>,
+            UnsafePointer<UnsafePointer<CChar>?>, UnsafePointer<CInt>, CInt) -> CInt
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ashell_worker_stage_native_exec") else {
+            throw WASIAbi.Errno.ENOTSUP
+        }
+        try WorkerDescriptors.withoutCancellation {
+            try wasi.withExactProcessSnapshot { entries, cwd in
+                guard let cwd else { throw WASIAbi.Errno.ENOTSUP }
+                var streams = [CInt](repeating: -1, count: 3)
+                for entry in entries where !entry.closeOnExec {
+                    if case .directory = entry.kind { continue }
+                    guard entry.slot < 3 else { throw WASIAbi.Errno.ENOTSUP }
+                    streams[Int(entry.slot)] = try nativeStream(entry, slot: entry.slot)
+                }
+                guard !streams.contains(-1) else { throw WASIAbi.Errno.EBADF }
+                let error = try withAOTCStringVector(argv) { arguments in
+                    try withAOTCStringVector(env) { environment in
+                        path.withCString { name in
+                            streams.withUnsafeBufferPointer {
+                                unsafeBitCast(symbol, to: Stage.self)(name, arguments, environment, $0.baseAddress!, cwd)
+                            }
+                        }
+                    }
+                }
+                if error != 0 { throw aotErrno(error) }
+            }
+        }
+    }
+
+    private func spawn(_ args: [UInt32], in memory: some GuestMemory, allowExec: Bool) throws -> CInt {
+        let flags = args[8], output = args[9]
+        let replacing = flags & 4 != 0
+        guard flags & ~7 == 0, args[3] != 0, flags & 2 == 0 || args[5] == 0 else { throw WASIAbi.Errno.EINVAL }
+        if replacing {
+            guard allowExec else { throw WASIAbi.Errno.ENOTSUP }
+            guard flags & 2 == 0, args[7] == 0 else { throw WASIAbi.Errno.EINVAL }
+        }
+        guard output != 0 else { throw WASIAbi.Errno.EFAULT }
+        try memory.withUnsafeMutableBufferPointer(offset: UInt(output), count: 4) { _ in }
+        let input = ProcessInput(memory: memory)
+        let path = try input.string(args[0], args[1])
+        let argv = try input.vector(args[2], args[3])
+        let env = flags & 2 == 0 ? try input.vector(args[4], args[5]) : environment
+        guard env.allSatisfy({ !$0.hasPrefix("=") && $0.contains("=") }) else { throw WASIAbi.Errno.EINVAL }
+        if replacing {
+            guard !path.isEmpty, flags & 1 != 0 ? !path.contains("/") : path.hasPrefix("/") else {
+                throw WASIAbi.Errno.ENOENT
+            }
+            try stageNativeExec(path, argv, env)
+            throw NativeExecReady()
+        }
+        guard !path.isEmpty, argv.first == path, flags & 1 != 0 || path.contains("/") else { throw WASIAbi.Errno.ENOTSUP }
+        let count = Int(args[7])
+        guard count <= 4096 else { throw WASIAbi.Errno.E2BIG }
+        let actions = try memory.withUnsafeMutableBufferPointer(offset: UInt(args[6]), count: count * 12) { bytes in
+            (0..<count).map { at in
+                (UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: at * 12, as: UInt32.self)),
+                 UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: at * 12 + 4, as: UInt32.self)),
+                 UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: at * 12 + 8, as: UInt32.self)))
+            }
+        }
+        let global = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let submit = dlsym(global, "ashell_wasi_spawn_stock"),
+              let reap = dlsym(global, "ashell_wasi_reap_stock"),
+              let release = dlsym(global, "ashell_wasi_release_stock"),
+              let signal = dlsym(global, "ashell_wasi_signal_stock") else { throw WASIAbi.Errno.ENOTSUP }
+        typealias Submit = @convention(c) (UnsafePointer<CChar>, CInt, UnsafePointer<UnsafePointer<CChar>?>,
+            UnsafePointer<UnsafePointer<CChar>?>, UnsafePointer<CInt>, UnsafeMutablePointer<UnsafeMutableRawPointer?>,
+            UnsafeMutablePointer<CInt>) -> CInt
+        return try WorkerDescriptors.withoutCancellation {
+            try wasi.withExactProcessSnapshot { entries, cwd in
+                guard let cwd else { throw WASIAbi.Errno.ENOTSUP }
+                typealias Stream = (entry: WASIBridgeToHost.InheritedDescriptor, closeOnExec: Bool)
+                var slots = Dictionary(uniqueKeysWithValues: entries.compactMap { entry -> (UInt32, Stream)? in
+                    if case .directory = entry.kind { return nil }
+                    return (entry.slot, (entry, entry.closeOnExec))
+                })
+                for (operation, source, target) in actions {
+                    guard let descriptor = slots[source] else { throw WASIAbi.Errno.EBADF }
+                    switch operation {
+                    case 1:
+                        guard target <= 2 else { throw WASIAbi.Errno.ENOTSUP }
+                        slots[target] = (descriptor.entry, false)
+                    case 2: slots.removeValue(forKey: source)
+                    default: throw WASIAbi.Errno.EINVAL
+                    }
+                }
+                let streams = try (UInt32(0)...2).map { slot -> CInt in
+                    guard let stream = slots[slot], !stream.closeOnExec else { throw WASIAbi.Errno.EBADF }
+                    return try nativeStream(stream.entry, slot: slot)
+                }
+                var receipt: UnsafeMutableRawPointer?
+                var pid: CInt = 0
+                let result = try withAOTCStringVector(argv) { argv in
+                    try withAOTCStringVector(env) { env in
+                        path.withCString { path in
+                            streams.withUnsafeBufferPointer { fds in
+                                unsafeBitCast(submit, to: Submit.self)(path, cwd, argv, env, fds.baseAddress!, &receipt, &pid)
+                            }
+                        }
+                    }
+                }
+                guard result == 0, let receipt else { throw result == 0 ? WASIAbi.Errno.EIO : aotErrno(result) }
+                let child = AOTWorkerChild(handle: receipt, reap: unsafeBitCast(reap, to: AOTWorkerChild.Reap.self),
+                    release: unsafeBitCast(release, to: AOTWorkerChild.Release.self),
+                    signal: unsafeBitCast(signal, to: AOTWorkerChild.Signal.self))
+                guard pid > 0, children[pid] == nil else { throw WASIAbi.Errno.EIO }
+                children[pid] = child
+                try write([UInt32(bitPattern: pid)], at: output, in: memory)
+                return 0
+            }
+        }
+    }
+
+    func wait(_ selector: CInt, _ flags: UInt32, _ address: UInt32, in memory: some GuestMemory) throws -> CInt {
+        let peek = flags & 2 != 0
+        guard flags & ~15 == 0, !peek || flags & 1 == 0 else { throw WASIAbi.Errno.EINVAL }
         guard selector > 0 || selector == -1 else { throw WASIAbi.Errno.ENOTSUP }
-        if flags != 2 {
+        if !peek {
             guard address != 0 else { throw WASIAbi.Errno.EFAULT }
             try memory.withUnsafeMutableBufferPointer(offset: UInt(address), count: 4) { _ in }
         }
@@ -877,6 +1174,14 @@ private final class AOTHost {
             for pid in pids {
                 guard let child = children[pid] else { continue }
                 if child.waitStatus == nil {
+                    if flags & 12 != 0, let jobEvent = child.jobEvent {
+                        let event = jobEvent(child.handle, CInt(flags & 14))
+                        if event > 0 {
+                            if !peek { try write([UInt32(bitPattern: event)], at: address, in: memory) }
+                            return pid
+                        }
+                        if event < 0, event != -ECHILD, event != -ESRCH { throw aotErrno(-event) }
+                    }
                     var status: CInt = 0
                     let result = child.reap(child.handle, &status)
                     if result < 0 {
@@ -890,19 +1195,19 @@ private final class AOTHost {
                     if result == 1 { child.waitStatus = status }
                 }
                 guard let status = child.waitStatus else { continue }
-                if flags != 2 {
+                if !peek {
                     try write([UInt32(bitPattern: status)], at: address, in: memory)
                     children.removeValue(forKey: pid)
                 }
                 return pid
             }
             guard !children.isEmpty else { throw WASIAbi.Errno.ECHILD }
-            if flags != 0 { return 0 }
+            if flags & 3 != 0 { return 0 }
             usleep(20_000)
         }
     }
 
-    private func write(_ words: [UInt32], at address: UInt32, in memory: AOTMemory) throws {
+    private func write(_ words: [UInt32], at address: UInt32, in memory: some GuestMemory) throws {
         guard address != 0 else { throw WASIAbi.Errno.EFAULT }
         try memory.withUnsafeMutableBufferPointer(offset: UInt(address), count: words.count * 4) { buffer in
             for (index, word) in words.enumerated() {
@@ -913,7 +1218,7 @@ private final class AOTHost {
         }
     }
 
-    func invoke(_ name: String, _ args: [UInt32], in memory: AOTMemory) throws -> CInt {
+    func invoke(_ name: String, _ args: [UInt32], in memory: some GuestMemory, allowExec: Bool = false) throws -> CInt {
         switch (name, args.count) {
         case ("process_dup", 2): return try wasi.duplicateProcessDescriptor(args[0], minimum: args[1])
         case ("process_dup2", 2): try wasi.duplicateProcessDescriptor(args[0], to: args[1]); return 0
@@ -927,18 +1232,336 @@ private final class AOTHost {
         case ("process_identity", 1):
             try write([getuid(), geteuid(), getgid(), getegid()], at: args[0], in: memory)
             return 0
+        case ("process_spawn", 10): return try spawn(args, in: memory, allowExec: allowExec)
         case ("process_wait", 3): return try wait(CInt(bitPattern: args[0]), args[1], args[2], in: memory)
-        case ("process_has_cwd", 0): return hasCwd ? 1 : 0
-        case ("process_control", 3):
-            typealias Control = @convention(c) (CInt, CInt, CInt) -> CInt
-            guard let control = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ashell_worker_process_control") else {
-                throw WASIAbi.Errno.ENOTSUP
+        case ("process_has_cwd", 0): return wasi.hasProcessWorkingDirectory ? 1 : 0
+        case ("process_tty", 4):
+            return try processTerminal(wasi, memory, operation: args[0], slot: args[1], value: args[2], pointer: args[3])
+        case ("process_chdir_at", 3):
+            try changeProcessDirectory(wasi, memory, slot: args[0], offset: args[1], length: args[2])
+            return 0
+        case ("process_kill", 2):
+            guard args[1] < 65 else { throw WASIAbi.Errno.EINVAL }
+            let target = CInt(bitPattern: args[0])
+            let signal: CInt
+            switch args[1] {
+            case 0, 15: signal = CInt(args[1])
+            case 18: signal = SIGCONT
+            case 19: signal = SIGSTOP
+            case 20: signal = SIGTSTP
+            default: throw WASIAbi.Errno.ENOTSUP
             }
-            let result = unsafeBitCast(control, to: Control.self)(CInt(bitPattern: args[0]), CInt(bitPattern: args[1]), CInt(bitPattern: args[2]))
-            guard result >= 0 else { throw aotErrno(-result) }
-            return result
+            if target < -1, target != CInt.min,
+               let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ashell_host_signal_group") {
+                typealias SignalGroup = @convention(c) (CInt, CInt) -> CInt
+                let result = unsafeBitCast(symbol, to: SignalGroup.self)(-target, signal)
+                guard result == 0 else { throw aotErrno(result) }
+                return 0
+            }
+            guard let child = children[target] else { throw WASIAbi.Errno.ESRCH }
+            let send: AOTWorkerChild.Signal
+            if let saved = child.signal { send = saved }
+            else if let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ashell_worker_signal_indexed_fork") {
+                send = unsafeBitCast(symbol, to: AOTWorkerChild.Signal.self)
+            } else { throw WASIAbi.Errno.ENOTSUP }
+            let result = send(child.handle, signal)
+            guard result == 0 else { throw aotErrno(result) }
+            return 0
+        case ("process_control", 3):
+            return try processControl(args[0], args[1], args[2])
         default: throw WASIAbi.Errno.ENOTSUP
         }
+    }
+}
+
+private final class JSCWASICommand {
+    private struct JavaScriptError: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private final class Result {
+        var exception: String?
+        var exitCode: UInt32?
+        var nativeExec = false
+        var replacement: (JSCWASICommand, WASIBridgeToHost.ProcessImageInputs)?
+    }
+
+    private static let processArity = [
+        "process_fork": 2, "process_pipe": 1, "process_wait": 3, "process_kill": 2, "process_tty": 4,
+        "process_dup": 2, "process_dup2": 2, "process_fd_flags": 2, "process_identity": 1,
+        "process_control": 3, "process_has_cwd": 0, "process_chdir_at": 3,
+        "process_spawn": 10, "process_exec_at": 7,
+    ]
+
+    private let context: JSContext
+    private let result: Result
+    private let host: AOTHost
+
+    convenience init(fork: IndexedWasmKitFork, host: AOTHost) throws {
+        guard let bytes = fork.javaScriptImage else { throw POSIXError(.ENOEXEC) }
+        try fork.module.validateIndexedForkProjection()
+        try self.init(bytes: bytes, module: fork.module, host: host)
+        try restore(fork)
+    }
+
+    private init(bytes: [UInt8], module: Module, host: AOTHost) throws {
+        self.host = host
+        let api = host.preview1
+        for item in module.imports {
+            guard case .function(let index) = item.descriptor, let actual = module.functionType(at: index) else {
+                throw POSIXError(.ENOEXEC)
+            }
+            let expected: FunctionType?
+            switch (item.module, item.name) {
+            case ("wasi_snapshot_preview1", _): expected = api[item.name]?.type
+            case ("ashell_v1", _):
+                expected = Self.processArity[item.name].map {
+                    FunctionType(parameters: .init(repeating: .i32, count: $0), results: [.i32])
+                }
+            default: expected = nil
+            }
+            guard actual == expected else { throw POSIXError(.ENOEXEC) }
+        }
+        guard let context = JSContext() else { throw POSIXError(.ENOTSUP) }
+        let result = Result()
+        self.context = context
+        self.result = result
+        context.exceptionHandler = { _, error in result.exception = error?.toString() }
+        let call: @convention(block) (String, JSValue, [String]) -> Int32 = { name, view, arguments in
+            let function = api[name]
+            let parameters = function?.type.parameters ?? Self.processArity[name].map {
+                Array(repeating: ValueType.i32, count: $0)
+            }
+            guard let parameters, parameters.count == arguments.count else { return -1 }
+            let values: [Value] = zip(parameters, arguments).compactMap { type, argument in
+                switch type {
+                case .i32: return UInt32(argument).map(Value.i32)
+                case .i64: return UInt64(argument).map(Value.i64)
+                default: return nil
+                }
+            }
+            guard values.count == arguments.count else { return -1 }
+            let js = view.context.jsGlobalContextRef
+            var exception: JSValueRef?
+            guard let buffer = JSValueToObject(js, view.jsValueRef, &exception), exception == nil else { return -1 }
+            let count = JSObjectGetTypedArrayByteLength(js, buffer, &exception)
+            guard exception == nil, let base = JSObjectGetTypedArrayBytesPtr(js, buffer, &exception), exception == nil else { return -1 }
+            // A Uint8Array view is supported even when retrieving the direct
+            // ArrayBuffer backing for WebAssembly.Memory is refused. Do not
+            // call any JavaScriptCore API while that temporary pointer is live.
+            if name == "process_exec_at" {
+                do {
+                    guard result.replacement == nil else { throw WASIAbi.Errno.EINVAL }
+                    // Copy all inputs and read the held file before invoking
+                    // JavaScriptCore again; the old memory pointer is temporary.
+                    let (bytes, inputs) = try host.readExec(values.map(\.i32),
+                        in: AOTMemory(bytes: UnsafeMutableRawBufferPointer(start: base, count: count)))
+                    let module = try parseWasm(bytes: bytes)
+                    try module.validateWASICommandShape()
+                    let command = try JSCWASICommand(bytes: bytes, module: module, host: host)
+                    result.replacement = (command, inputs)
+                    return 1
+                } catch let error as WASIAbi.Errno { return -Int32(error.rawValue) }
+                catch { return -Int32(WASIAbi.Errno.ENOEXEC.rawValue) }
+            }
+            do {
+                let memory = AOTMemory(bytes: UnsafeMutableRawBufferPointer(start: base, count: count))
+                guard let function else {
+                    do { return try host.invoke(name, values.map(\.i32), in: memory, allowExec: true) }
+                    catch is NativeExecReady { result.nativeExec = true; return 1 }
+                    catch let error as WASIAbi.Errno { return -Int32(error.rawValue) }
+                    catch { return -Int32(WASIAbi.Errno.EIO.rawValue) }
+                }
+                let returned = try function.implementation(memory, values)
+                if returned.count == 1, case .i32(let code) = returned[0] { return Int32(bitPattern: code) }
+                return returned.isEmpty ? 0 : -1
+            } catch let exit as WASIExitCode {
+                result.exitCode = exit.code
+                return -1
+            } catch { return -1 }
+        }
+        context.setObject(call, forKeyedSubscript: "nativeWasi" as NSString)
+        try bytes.withUnsafeBytes { try Self.setBytes($0, named: "imageBytes", in: context) }
+        context.evaluateScript("""
+            const image = new WebAssembly.Module(imageBytes);
+            imageBytes = undefined;
+            let instance;
+            let rewindFrame;
+            let rewound = false;
+            const ashell = {
+                process_fork(data, length) {
+                    if (!rewindFrame || rewound) return -58;
+                    const exp = instance.exports;
+                    if ((data >>> 0) !== rewindFrame[0] || (length >>> 0) !== rewindFrame[1] || exp.asyncify_get_state() !== 2)
+                        throw new Error("Indexed fork rewind call does not match");
+                    exp.asyncify_stop_rewind();
+                    rewound = true;
+                    return 0;
+                },
+            };
+            const typed = WebAssembly.Module.imports(image);
+            const call = (name, args) => {
+                const values = args.map(v => String(typeof v === 'bigint' ? BigInt.asUintN(64, v) : v >>> 0));
+                const view = new Uint8Array(instance.exports.memory.buffer);
+                return nativeWasi(name, view, values);
+            };
+            const imports = Object.fromEntries(typed.filter(item => item.module === 'wasi_snapshot_preview1')
+                .map(({name}) => [name, (...args) => {
+                    const code = call(name, args);
+                    if (code === -1) throw new Error('WASI import ended: ' + name);
+                    return code;
+                }]));
+            for (const {module, name} of typed) {
+                if (module === 'ashell_v1' && name !== 'process_fork') ashell[name] = (...args) => {
+                    const code = call(name, args);
+                    if ((name === 'process_exec_at' || name === 'process_spawn') && code === 1) throw new Error("exec ready");
+                    return code;
+                };
+            }
+            instance = new WebAssembly.Instance(image, {
+                wasi_snapshot_preview1: imports, ashell_v1: ashell,
+            });
+            """)
+        if let error = result.exception { throw JavaScriptError(description: error) }
+    }
+
+    private static func setBytes(_ bytes: UnsafeRawBufferPointer, named name: String, in context: JSContext) throws {
+        let js = context.jsGlobalContextRef
+        var exception: JSValueRef?
+        guard let array = JSObjectMakeTypedArray(js, kJSTypedArrayTypeUint8Array, bytes.count, &exception), exception == nil else {
+            throw POSIXError(.ENOMEM)
+        }
+        if let base = bytes.baseAddress, !bytes.isEmpty {
+            guard let target = JSObjectGetTypedArrayBytesPtr(js, array, &exception), exception == nil else { throw POSIXError(.ENOMEM) }
+            target.copyMemory(from: base, byteCount: bytes.count)
+        }
+        context.setObject(JSValue(jsValueRef: array, in: context), forKeyedSubscript: name as NSString)
+    }
+
+    private func restore(_ continuation: IndexedWasmKitFork) throws {
+        try continuation.snapshot.withProjection { memory, globals, tables in
+            try Self.setBytes(memory, named: "forkMemory", in: context)
+            let values = try globals.map { value -> String in
+                switch value {
+                case .i32(let bits): String(bits)
+                case .i64(let bits): String(bits)
+                default: throw POSIXError(.ENOEXEC)
+                }
+            }
+            context.setObject(values, forKeyedSubscript: "forkGlobals" as NSString)
+            context.setObject(tables.map { $0.map { $0 ?? -1 } }, forKeyedSubscript: "forkTables" as NSString)
+        }
+        context.setObject([continuation.data, continuation.length, continuation.stack], forKeyedSubscript: "forkFrame" as NSString)
+        context.evaluateScript("""
+            {
+                const exp = instance.exports;
+                const prefix = "__ashell_fork_v1_";
+                const mem = exp[prefix + "memory"];
+                if (!(mem instanceof WebAssembly.Memory) || mem !== exp.memory ||
+                    mem.buffer.byteLength > forkMemory.length ||
+                    !["_start", "asyncify_start_rewind", "asyncify_get_state", "asyncify_stop_rewind"]
+                        .every(name => typeof exp[name] === "function"))
+                    throw new Error("Indexed fork memory shape differs");
+                mem.grow((forkMemory.length - mem.buffer.byteLength) / 65536);
+                new Uint8Array(mem.buffer).set(forkMemory);
+                const at = name => Number(name.slice(prefix.length + 1));
+                const names = tag => Object.keys(exp).filter(n => n.startsWith(prefix + tag) && /^\\d+$/.test(n.slice(prefix.length + 1)))
+                    .sort((a, b) => at(a) - at(b));
+                const globalNames = names("g"), tableNames = names("t");
+                if (globalNames.length !== forkGlobals.length || tableNames.length !== forkTables.length)
+                    throw new Error("Indexed fork resource shape differs");
+                globalNames.forEach((name, i) => {
+                    const target = exp[name];
+                    target.value = typeof target.value === "bigint" ? BigInt.asIntN(64, BigInt(forkGlobals[i])) : Number(forkGlobals[i]) | 0;
+                });
+                tableNames.forEach((name, i) => {
+                    const target = exp[name], entries = forkTables[i];
+                    if (target.length > entries.length) throw new Error("Indexed fork table would shrink");
+                    target.grow(entries.length - target.length);
+                    entries.forEach((index, slot) => target.set(slot, index < 0 ? null : exp[prefix + "f" + index]));
+                });
+                exp.__stack_pointer.value = forkFrame[2] | 0;
+                rewindFrame = forkFrame;
+                forkMemory = forkGlobals = forkTables = forkFrame = undefined;
+            }
+            """)
+        if let error = result.exception { throw JavaScriptError(description: error) }
+    }
+
+    func run() throws -> Int32 {
+        var image = self
+        while true {
+            let status = try image.start()
+            guard let (next, inputs) = image.result.replacement else { return status }
+            image.result.replacement = nil
+            host.commitExec(inputs)
+            image = next
+        }
+    }
+
+    private func start() throws -> Int32 {
+        context.evaluateScript("""
+            if (rewindFrame) instance.exports.asyncify_start_rewind(rewindFrame[0]);
+            instance.exports._start();
+            """)
+        // proc_exit raises the sentinel JS exception to stop _start. Confirm
+        // that it was reached on the resumed branch before accepting status.
+        if context.evaluateScript("rewindFrame && !rewound")?.toBool() == true {
+            throw JavaScriptError(description: "Indexed fork rewind was not consumed")
+        }
+        if result.nativeExec || result.replacement != nil { return 0 }
+        if let code = result.exitCode { return Int32(bitPattern: code) }
+        if let error = result.exception { throw JavaScriptError(description: error) }
+        return 0
+    }
+}
+
+@_cdecl("ashell_wasm_jsc_prepare_indexed_fork")
+public func ashell_wasm_jsc_prepare_indexed_fork(_ image: CInt, _ continuation: CInt,
+    _ output: UnsafeMutablePointer<UnsafeMutableRawPointer?>?) -> CInt {
+    guard let output else { return EINVAL }
+    output.pointee = nil
+    do {
+        let fork = try IndexedWasmKitFork(image: image, continuation: continuation, javaScript: true)
+        let wasi = try WASIBridgeToHost(args: [], environment: [:], fileSystem: .host())
+        try wasi.runAndClose { bridge in
+            _ = try JSCWASICommand(fork: fork,
+                host: AOTHost(wasi: bridge, fork: fork, arguments: [], environment: []))
+        }
+        output.pointee = Unmanaged.passRetained(fork).toOpaque()
+        return 0
+    } catch let error as POSIXError { return error.code.rawValue }
+    catch { return ENOEXEC }
+}
+
+@_cdecl("ashell_wasm_jsc_release_indexed_fork")
+public func ashell_wasm_jsc_release_indexed_fork(_ state: UnsafeMutableRawPointer?) {
+    ashell_wasmkit_release_indexed_fork(state)
+}
+
+@_cdecl("wasm_jsc_with_indexed_process_grant")
+public func wasmJSCWithIndexedProcessGrant(
+    argc: CInt, argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?, state: UnsafeMutableRawPointer?,
+    records: UnsafePointer<CInt>?, labels: UnsafePointer<UnsafePointer<CChar>?>?, count: Int, cwd: CInt
+) -> CInt {
+    guard let state, (2...256).contains(argc), let args = convertCArguments(argc: argc, argv: argv) else { return 126 }
+    let fork = Unmanaged<IndexedWasmKitFork>.fromOpaque(state).takeUnretainedValue()
+    do {
+        let grant = try decodeExactGrant(records, labels, count, cwd)
+        let rawEnvironment = environmentAsArray()?.compactMap { $0 as? String } ?? []
+        var environment: [String: String] = [:]
+        for entry in rawEnvironment {
+            if let equals = entry.firstIndex(of: "="), equals != entry.startIndex {
+                environment[String(entry[..<equals])] = String(entry[entry.index(after: equals)...])
+            }
+        }
+        return try WorkerDescriptors.run(arguments: Array(args.dropFirst()), environment: environment, exact: grant) { wasi, _ in
+            try JSCWASICommand(fork: fork, host: AOTHost(wasi: wasi, fork: fork, arguments: args,
+                environment: rawEnvironment)).run()
+        }
+    } catch {
+        fputs("wasm-jsc: indexed resume failed: \(error)\n", thread_stderr)
+        return 126
     }
 }
 
@@ -970,7 +1593,7 @@ public func ashell_aot_host_run(_ argc: CInt, _ argv: UnsafeMutablePointer<Unsaf
             }
         }
         return try WorkerDescriptors.run(arguments: arguments, environment: environment, exact: exact) { wasi, _ in
-            let host = AOTHost(wasi: wasi, fork: fork, arguments: arguments, environment: environmentEntries, hasCwd: cwd >= 0)
+            let host = AOTHost(wasi: wasi, fork: fork, arguments: arguments, environment: environmentEntries)
             return withExtendedLifetime(host) { entry(Unmanaged.passUnretained(host).toOpaque(), context) }
         }
     } catch { return 126 }
@@ -1138,6 +1761,86 @@ private func decodeExactGrant(
     return (entries, cwd)
 }
 
+private func linkInterpreterDescriptors(to imports: inout Imports, store: Store, host: AOTHost) {
+    for (name, arity) in [("process_dup", 2), ("process_dup2", 2), ("process_fd_flags", 2),
+                          ("process_pipe", 1), ("process_identity", 1), ("process_spawn", 10), ("process_wait", 3), ("process_kill", 2)] {
+        imports.define(module: "ashell_v1", name: name,
+            Function(store: store, parameters: .init(repeating: .i32, count: arity), results: [.i32]) { caller, args in
+                guard let memory = caller.instance?.exports[memory: "memory"] else {
+                    return [.i32(UInt32(bitPattern: -Int32(WASIAbi.Errno.EFAULT.rawValue)))]
+                }
+                do {
+                    let result = try host.invoke(name, args.map(\.i32), in: memory, allowExec: true)
+                    return [.i32(UInt32(bitPattern: result))]
+                } catch let ready as NativeExecReady {
+                    throw ready
+                } catch let error as WASIAbi.Errno {
+                    return [.i32(UInt32(bitPattern: -Int32(error.rawValue)))]
+                } catch is Trap {
+                    return [.i32(UInt32(bitPattern: -Int32(WASIAbi.Errno.EFAULT.rawValue)))]
+                } catch {
+                    return [.i32(UInt32(bitPattern: -Int32(WASIAbi.Errno.EIO.rawValue)))]
+                }
+            })
+    }
+}
+
+private func linkProcessControl(to imports: inout Imports, store: Store) {
+    imports.define(module: "ashell_v1", name: "process_control",
+        Function(store: store, parameters: [.i32, .i32, .i32], results: [.i32]) { _, args in
+            do {
+                let result = try processControl(args[0].i32, args[1].i32, args[2].i32)
+                return [.i32(UInt32(bitPattern: result))]
+            } catch let error as WASIAbi.Errno {
+                return [.i32(UInt32(bitPattern: -Int32(error.rawValue)))]
+            } catch {
+                return [.i32(UInt32(bitPattern: -Int32(WASIAbi.Errno.EIO.rawValue)))]
+            }
+        })
+}
+
+private func linkProcessDirectory(to imports: inout Imports, store: Store, exactWASI: WASIBridgeToHost?) {
+    imports.define(module: "ashell_v1", name: "process_has_cwd",
+        Function(store: store, parameters: [], results: [.i32]) { _, _ in
+            [.i32(exactWASI?.hasProcessWorkingDirectory == true ? 1 : 0)]
+        })
+    imports.define(module: "ashell_v1", name: "process_chdir_at",
+        Function(store: store, parameters: [.i32, .i32, .i32], results: [.i32]) { caller, args in
+            guard let wasi = exactWASI else {
+                return [.i32(UInt32(bitPattern: -Int32(WASIAbi.Errno.ENOTSUP.rawValue)))]
+            }
+            guard let memory = caller.instance?.exports[memory: "memory"] else {
+                return [.i32(UInt32(bitPattern: -Int32(WASIAbi.Errno.EFAULT.rawValue)))]
+            }
+            do {
+                try changeProcessDirectory(wasi, memory, slot: args[0].i32, offset: args[1].i32, length: args[2].i32)
+                return [.i32(0)]
+            } catch let error as WASIAbi.Errno {
+                return [.i32(UInt32(bitPattern: -Int32(error.rawValue)))]
+            } catch {
+                return [.i32(UInt32(bitPattern: -Int32(WASIAbi.Errno.EIO.rawValue)))]
+            }
+        })
+}
+
+private func linkProcessTerminal(to imports: inout Imports, store: Store, wasi: WASIBridgeToHost) {
+    imports.define(module: "ashell_v1", name: "process_tty",
+        Function(store: store, parameters: [.i32, .i32, .i32, .i32], results: [.i32]) { caller, args in
+            guard let memory = caller.instance?.exports[memory: "memory"] else {
+                return [.i32(UInt32(bitPattern: -Int32(WASIAbi.Errno.EFAULT.rawValue)))]
+            }
+            do {
+                let result = try processTerminal(wasi, memory, operation: args[0].i32, slot: args[1].i32,
+                                                 value: args[2].i32, pointer: args[3].i32)
+                return [.i32(UInt32(bitPattern: result))]
+            } catch let error as WASIAbi.Errno {
+                return [.i32(UInt32(bitPattern: -Int32(error.rawValue)))]
+            } catch {
+                return [.i32(UInt32(bitPattern: -Int32(WASIAbi.Errno.EIO.rawValue)))]
+            }
+        })
+}
+
 private func linkExactProcessRestrictions(to imports: inout Imports, store: Store) {
     // The descriptor table confines WASI paths, not a-Shell's legacy host imports.
     for (name, arity) in [("ashell_getcwd", 3), ("ashell_chdir", 2), ("ashell_system", 2)] {
@@ -1148,10 +1851,96 @@ private func linkExactProcessRestrictions(to imports: inout Imports, store: Stor
     }
 }
 
-private func checkedIndexedImage(_ module: Module, bytes: [UInt8]) throws -> [UInt8]? {
-    guard module.exports.contains(where: { $0.name == "__ashell_fork_v1_memory" }) else { return nil }
-    try module.validateIndexedForkProjection()
-    return bytes
+private func usesIndexedFork(_ module: Module) -> Bool {
+    module.imports.contains { $0.module == "ashell_v1" && $0.name == "process_fork" }
+}
+
+private final class InterpreterImages {
+    struct Prepared {
+        let start: () throws -> UInt32
+    }
+    private struct Ready: Error {}
+
+    private let engine = Engine()
+    private let host: AOTHost
+    private let tty: TTYBridge
+    private let exact: Bool
+    private let allowHostTTY: Bool
+    private var staged: (Prepared, WASIBridgeToHost.ProcessImageInputs)?
+
+    init(host: AOTHost, tty: TTYBridge, exact: Bool, allowHostTTY: Bool) {
+        self.host = host
+        self.tty = tty
+        self.exact = exact
+        self.allowHostTTY = allowHostTTY
+    }
+
+    func prepare(_ module: Module, source: [UInt8]?, continuation: IndexedWasmKitFork?, replacement: Bool) throws -> Prepared {
+        let store = Store(engine: engine)
+        let wasi = host.wasi
+        var imports = Imports()
+        wasi.link(to: &imports, store: store)
+        linkInterpreterDescriptors(to: &imports, store: store, host: host)
+        linkProcessControl(to: &imports, store: store)
+        linkProcessDirectory(to: &imports, store: store, exactWASI: exact ? wasi : nil)
+        // A host exports either the combined process hook or the split terminal hooks.
+        if dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ashell_process_tty_v1") != nil {
+            linkProcessTerminal(to: &imports, store: store, wasi: wasi)
+        } else {
+            tty.linkProcessTTY(to: &imports, store: store, wasi: wasi)
+        }
+        if exact { linkExactProcessRestrictions(to: &imports, store: store) }
+        tty.link(to: &imports, store: store, allowHostTTY: allowHostTTY)
+        imports.define(module: "ashell_v1", name: "process_exec_at",
+            Function(store: store, parameters: Array(repeating: .i32, count: 7), results: [.i32]) { [unowned self] caller, args in
+                guard self.exact, let memory = caller.instance?.exports[memory: "memory"] else {
+                    return [.i32(UInt32(bitPattern: -58))]
+                }
+                do {
+                    try self.stage(args.map(\.i32), memory: memory)
+                } catch let error as WASIAbi.Errno {
+                    return [.i32(UInt32(bitPattern: -Int32(error.rawValue)))]
+                } catch is Trap {
+                    return [.i32(UInt32(bitPattern: -Int32(WASIAbi.Errno.EFAULT.rawValue)))]
+                } catch {
+                    return [.i32(UInt32(bitPattern: -Int32(WASIAbi.Errno.ENOEXEC.rawValue)))]
+                }
+                throw Ready()
+            })
+        if let continuation {
+            let rewind = ProcessBridge(fork: continuation)
+            rewind.link(to: &imports, store: store)
+            let instance = try continuation.restore(store: store, imports: imports)
+            return Prepared { try rewind.resume(instance, wasi: wasi) }
+        }
+        let parent = source.map { InterpreterParentFork(image: $0, host: host) }
+        parent?.link(to: &imports, store: store)
+        let instance = try replacement ? module.prepareWASICommand(store: store, imports: imports) :
+            module.instantiate(store: store, imports: imports)
+        return Prepared { try parent?.run(instance) ?? wasi.start(instance) }
+    }
+
+    private func stage(_ args: [UInt32], memory: Memory) throws {
+        guard staged == nil, args[4] > 0 else { throw WASIAbi.Errno.EINVAL }
+        let (bytes, inputs) = try host.readExec(args, in: memory)
+        let module = try parseWasm(bytes: bytes)
+        staged = (try prepare(module, source: usesIndexedFork(module) ? bytes : nil, continuation: nil, replacement: true),
+                  inputs)
+    }
+
+    func run(_ first: Prepared) throws -> UInt32 {
+        var active = first
+        while true {
+            do { return try active.start() }
+            catch is NativeExecReady { return 0 }
+            catch is Ready {
+                guard let (next, inputs) = staged else { throw POSIXError(.ENOEXEC) }
+                staged = nil
+                host.commitExec(inputs)
+                active = next
+            }
+        }
+    }
 }
 
 private func runWasmKit(
@@ -1169,26 +1958,28 @@ private func runWasmKit(
     
     do {
         let module: Module
-        let indexedImage: [UInt8]?
+        let parentImage: [UInt8]?
         if let fork {
             module = fork.module
-            indexedImage = fork.bytes
+            parentImage = nil
         } else if let image {
             let bytes = try readHeldProcessFile(image)
             module = try parseWasm(bytes: bytes)
-            indexedImage = try checkedIndexedImage(module, bytes: bytes)
+            parentImage = usesIndexedFork(module) ? bytes : nil
         } else {
-            let input = try parseWasm(filePath: args[1])
-            if input.exports.contains(where: { $0.name == "__ashell_fork_v1_memory" }) {
-                let descriptor = open(args[1], O_RDONLY | O_CLOEXEC)
-                guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-                defer { _ = close(descriptor) }
-                let bytes = try readHeldProcessFile(descriptor)
+            let path = args[1]
+            let loaded = try parseWasm(filePath: path)
+            if usesIndexedFork(loaded) {
+                let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+                guard fd >= 0 else { throw aotErrno(errno) }
+                defer { close(fd) }
+                let bytes = try readHeldProcessFile(fd)
+                // Instantiate exactly the bytes the broker will receive.
                 module = try parseWasm(bytes: bytes)
-                indexedImage = try checkedIndexedImage(module, bytes: bytes)
+                parentImage = usesIndexedFork(module) ? bytes : nil
             } else {
-                module = input
-                indexedImage = nil
+                module = loaded
+                parentImage = nil
             }
         }
         
@@ -1220,23 +2011,16 @@ private func runWasmKit(
             }
             let tty = TTYBridge()
             defer { tty.restore() }
-            let exitCode = try WorkerDescriptors.run(arguments: arguments, environment: environment, exact: exact) { wasi, allowTTY in
-                // Create engine and store
-                let engine = Engine()
-                let store = Store(engine: engine)
-                // Instantiate a parsed module importing WASI
-                var imports = Imports()
-                wasi.link(to: &imports, store: store)
-                if exact != nil { linkExactProcessRestrictions(to: &imports, store: store) }
-                tty.link(to: &imports, store: store, allowHostTTY: allowTTY)
-                tty.linkProcessTTY(to: &imports, store: store, wasi: wasi)
-                let process = ProcessBridge(image: indexedImage, arguments: args,
-                                            environment: environment.map { "\($0.key)=\($0.value)" })
-                process.link(to: &imports, store: store)
-                let instance: Instance
-                if let fork { instance = try fork.restore(store: store, imports: imports) }
-                else { instance = try module.instantiate(store: store, imports: imports) }
-                return try process.run(instance, wasi: wasi, restored: fork)
+            let needsExact = parentImage != nil || module.imports.contains {
+                $0.module == "ashell_v1" && ($0.name == "process_exec_at" || $0.name == "process_spawn")
+            }
+            let exitCode = try WorkerDescriptors.run(arguments: arguments, environment: environment, exact: exact,
+                                                       indexedSceneRoot: needsExact) { wasi, allowTTY in
+                let host = AOTHost(wasi: wasi, fork: fork, arguments: args,
+                                   environment: environment.map { "\($0.key)=\($0.value)" })
+                let runner = InterpreterImages(host: host, tty: tty, exact: exact != nil || wasi.hasProcessWorkingDirectory,
+                                               allowHostTTY: allowTTY)
+                return try runner.run(runner.prepare(module, source: parentImage, continuation: fork, replacement: false))
             }
             if (exitCode != 0) {
                 // fputs("wasmkit: \(String(cString: strerror(Int32(exitCode))), default: "unknown error \(exitCode)")\n", thread_stdout)
