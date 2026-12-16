@@ -19,6 +19,12 @@ bash tests/tty-bridge.sh /private/tmp/wasmkit-tty
 
 It builds the command against a stand-in for `ios_system`, runs `tests/tty-bridge/tty.c` on a pty and checks the pty's terminal mode before, during and after each run.
 
+## Cooperative worker checkpoints
+
+On iOS, the pinned WasmKit engine can call the embedding worker's optional `herdr_worker_guest_checkpoint` when entering an implemented Preview 1 host call and `herdr_worker_guest_wait_readable` before an ordinary platform `read`. The readable wait does not cover positional reads or synthetic terminal reads. These hooks let a worker pause a guest at a supported boundary without suspending the worker itself. An embedder that does not export the hooks keeps the existing behavior.
+
+To check the hooks on Simulator, compile `tests/worker-checkpoint.wat` with `wasm-tools parse`. Build `tests/worker-checkpoint.m` for the Simulator against `ios_system.framework` and `WasmKitCommand.framework` with `-fobjc-arc -Wl,-export_dynamic -Wl,-rpath,@executable_path/Frameworks`. Place both frameworks beside the executable in `Frameworks/`, then run the executable with the compiled guest path using `xcrun simctl spawn`. The test feeds stdin through a pipe. Without the engine hooks it exits 66 and prints `preview1=0 read=0`; with both hooks it exits 0 and reports a nonzero Preview 1 count and one read checkpoint.
+
 ## Inherited descriptors
 
 A host can transfer open descriptors to the normal `wasmkit` entry point. The optional `herdr_worker_take_process_capabilities` hook returns an array of three-int records (native FD, guest slot, flags) and a malloc-owned trailer describing directory slots and their guest labels. The command frees any returned trailer, even on error, and takes ownership of descriptor records only on success. Without the capability hook or a worker grant, ordinary commands keep their existing stdio and preopens.
