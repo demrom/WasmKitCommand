@@ -854,6 +854,8 @@ private func withHeldAOTBytes<T>(_ bytes: UnsafeRawBufferPointer, _ body: (CInt)
     return try body(fd)
 }
 
+private let maximumFileActions = 4096
+
 private struct ProcessInput<M: GuestMemory> {
     let memory: M
 
@@ -865,9 +867,9 @@ private struct ProcessInput<M: GuestMemory> {
             return value
         }
     }
-    func actions(_ address: UInt32, _ length: UInt32) throws -> [(UInt32, UInt32, UInt32)] {
+    func actions(_ address: UInt32, _ length: UInt32, limit: Int = maximumFileActions) throws -> [(UInt32, UInt32, UInt32)] {
         let count = Int(length)
-        guard count <= 4096 else { throw WASIAbi.Errno.E2BIG }
+        guard count <= limit else { throw WASIAbi.Errno.E2BIG }
         return try memory.withUnsafeMutableBufferPointer(offset: UInt(address), count: count * 12) { bytes in
             (0..<count).map { at in
                 (UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: at * 12, as: UInt32.self)),
@@ -998,10 +1000,10 @@ private final class AOTHost {
         let argv = try input.vector(args[3], args[4])
         let env = try input.vector(args[5], args[6])
         guard env.allSatisfy({ !$0.hasPrefix("=") && $0.contains("=") }) else { throw WASIAbi.Errno.EINVAL }
-        var actions = try input.actions(args[7], args[8])
+        // The SDK may append group and signal state after a full list of file actions.
+        // Only a valid three-record trailer is exempt from the file action limit.
+        var actions = try input.actions(args[7], args[8], limit: maximumFileActions + 3)
         var setup: [UInt32]?
-        // The SDK appends exactly three records when spawn attributes are present.
-        // Do not interpret group IDs or signal bits as descriptor numbers.
         if let index = actions.firstIndex(where: { $0.0 == 3 }) {
             guard actions.count - index == 3, actions[index + 1].0 == 4, actions[index + 2].0 == 5 else {
                 throw WASIAbi.Errno.EINVAL
@@ -1011,6 +1013,7 @@ private final class AOTHost {
             setup = actions[index...].flatMap { [$0.1, $0.2] }
             actions.removeLast(3)
         }
+        guard actions.count <= maximumFileActions else { throw WASIAbi.Errno.E2BIG }
         let pid = try wasi.withProcessExecutable(directory: args[0], path: path) { image in
             try wasi.withExactProcessSnapshot { entries, cwd in
                 var slots = Dictionary(uniqueKeysWithValues: entries.map { ($0.slot, $0) })

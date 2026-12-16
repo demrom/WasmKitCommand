@@ -23,7 +23,7 @@
   (func $run (param $size i32) (param $count i32) (result i32)
     (call $spawn (i32.const 2) (i32.const 16) (local.get $size)
       (i32.const 64) (i32.const 2) (i32.const 80) (i32.const 1)
-      (i32.const 96) (local.get $count) (i32.const 168)))
+      (i32.const 256) (local.get $count) (i32.const 168)))
   (func $exercise (param $count i32) (local $pid i32)
     (if (i32.ne (call $run (i32.const 5) (i32.const 2)) (i32.const -44)) (then (call $exit (i32.const 91))))
     (if (call $run (i32.const 10) (local.get $count)) (then (call $exit (i32.const 92))))
@@ -40,5 +40,18 @@
     (if (i32.ne (i32.load (i32.const 192)) (i32.const 1)) (then (call $exit (i32.const 98))))
     (if (i32.ne (i32.load8_u (i32.const 208)) (i32.const 66)) (then (call $exit (i32.const 97)))))
   (func (export "_start")
+    (local $p i32)
+    (memory.copy (i32.const 256) (i32.const 96) (i32.const 36))
     (call $exercise (i32.const 3))
-    (call $exercise (i32.const 6))))
+    ;; Fill the rest of the 4096 file actions with repeated closes of slot 9.
+    ;; Keep a 4097th close for the negative control before appending setup.
+    (local.set $p (i32.const 292))
+    (loop $fill
+      (memory.copy (local.get $p) (i32.const 120) (i32.const 12))
+      (local.set $p (i32.add (local.get $p) (i32.const 12)))
+      (br_if $fill (i32.lt_u (local.get $p) (i32.const 49420))))
+    (if (i32.ne (call $run (i32.const 10) (i32.const 4097)) (i32.const -1))
+      (then (call $exit (i32.const 99))))
+    ;; These three records carry attributes and consume no file action slots.
+    (memory.copy (i32.const 49408) (i32.const 132) (i32.const 36))
+    (call $exercise (i32.const 4099))))
