@@ -366,7 +366,7 @@ private func readHeldBytes(_ descriptor: CInt, range: Range<Int>) throws -> [UIn
 // backing files after admission must not change what the worker resumes.
 private final class IndexedWasmKitFork {
     private let libraryRecords: [UInt8]
-    let javaScriptImage: [UInt8]?
+    let sourceImage: [UInt8]?
     let module: Module
     let digest: [UInt8]
     let snapshot: ForkStoreSnapshot
@@ -377,7 +377,9 @@ private final class IndexedWasmKitFork {
     init(image: CInt, continuation: CInt, aotDigest: UnsafeBufferPointer<UInt8>? = nil,
          javaScript: Bool = false) throws {
         let bytes = try readHeldProcessFile(image)
-        javaScriptImage = javaScript ? bytes : nil
+        // A restored interpreter can fork again. Keep the validated image
+        // rather than reading a changed path or a borrowed descriptor.
+        sourceImage = aotDigest == nil ? bytes : nil
         digest = Array(SHA256.hash(data: bytes))
         if let aotDigest, !digest.elementsEqual(aotDigest) { throw POSIXError(.ENOEXEC) }
         module = try parseWasm(bytes: bytes)
@@ -532,6 +534,16 @@ private final class InterpreterParentFork {
     private var pending: Frame?
     private var result: CInt?
 
+    init(resuming fork: IndexedWasmKitFork, host: AOTHost, libraries: InterpreterLibraries) throws {
+        guard let image = fork.sourceImage else { throw POSIXError(.ENOEXEC) }
+        self.image = image
+        digest = fork.digest
+        self.host = host
+        self.libraries = libraries
+        pending = Frame(data: fork.data, length: fork.length, stack: fork.stack)
+        result = 0
+    }
+
     init(image: [UInt8], host: AOTHost, libraries: InterpreterLibraries) {
         self.libraries = libraries
         self.image = image
@@ -551,9 +563,7 @@ private final class InterpreterParentFork {
     private func capture(_ caller: borrowing Caller, data: UInt32, length: UInt32) throws -> CInt {
         guard !libraries.linking else { return -58 }
         guard let exports = caller.instance?.exports,
-              let memory = exports[memory: "memory"], exports[memory: "__ashell_fork_v1_memory"] != nil,
-              let state = exports[function: "asyncify_get_state"],
-              let stack = exports[global: "__stack_pointer"] else { return -58 }
+              let state = exports[function: "asyncify_get_state"] else { return -58 }
         if let result {
             guard let pending, pending.data == data, pending.length == length,
                   try state.invoke() == [.i32(2)], let stop = exports[function: "asyncify_stop_rewind"] else {
@@ -564,6 +574,8 @@ private final class InterpreterParentFork {
             self.result = nil
             return result
         }
+        guard let memory = exports[memory: "memory"], exports[memory: "__ashell_fork_v1_memory"] != nil,
+              let stack = exports[global: "__stack_pointer"] else { return -58 }
         // Rewind needs a writable i32 stack pointer. Check before submitting
         // a child, even if a guest exports a malformed fork profile.
         guard case .i32(let savedStack) = stack.value else { return -28 }
@@ -583,7 +595,12 @@ private final class InterpreterParentFork {
     }
 
     func run(_ instance: Instance) throws -> UInt32 {
+        if let frame = pending {
+            guard let rewind = instance.exports[function: "asyncify_start_rewind"] else { throw POSIXError(.ENOEXEC) }
+            try rewind.invoke([.i32(frame.data)])
+        }
         var status = try host.wasi.start(instance)
+        guard result == nil else { throw POSIXError(.ENOEXEC) }
         while let frame = pending {
             let exports = instance.exports
             guard result == nil, let state = exports[function: "asyncify_get_state"],
@@ -616,36 +633,6 @@ private final class InterpreterParentFork {
             status = try host.wasi.start(instance)
             guard result == nil else { throw POSIXError(.ENOEXEC) }
         }
-        return status
-    }
-}
-
-private final class ProcessBridge {
-    private let fork: IndexedWasmKitFork
-    private var delivered = false
-
-    init(fork: IndexedWasmKitFork) {
-        self.fork = fork
-    }
-
-    func link(to imports: inout Imports, store: Store) {
-        imports.define(module: "ashell_v1", name: "process_fork",
-            Function(store: store, parameters: [.i32, .i32], results: [.i32]) { caller, args in
-                guard !self.delivered, args == [.i32(self.fork.data), .i32(self.fork.length)],
-                      let exports = caller.instance?.exports,
-                      let state = exports[function: "asyncify_get_state"], try state.invoke() == [.i32(2)],
-                      let stop = exports[function: "asyncify_stop_rewind"] else { throw POSIXError(.ENOEXEC) }
-                try stop.invoke()
-                self.delivered = true
-                return [.i32(0)]
-            })
-    }
-
-    func resume(_ instance: Instance, wasi: WASIBridgeToHost) throws -> UInt32 {
-        guard let rewind = instance.exports[function: "asyncify_start_rewind"] else { throw POSIXError(.ENOEXEC) }
-        try rewind.invoke([.i32(fork.data)])
-        let status = try wasi.start(instance)
-        guard delivered else { throw POSIXError(.ENOEXEC) }
         return status
     }
 }
@@ -1412,7 +1399,7 @@ private final class JSCWASICommand {
     private let host: AOTHost
 
     convenience init(fork: IndexedWasmKitFork, host: AOTHost) throws {
-        guard let bytes = fork.javaScriptImage else { throw POSIXError(.ENOEXEC) }
+        guard let bytes = fork.sourceImage else { throw POSIXError(.ENOEXEC) }
         try fork.module.validateIndexedForkProjection()
         try self.init(bytes: bytes, module: fork.module, host: host)
         try restore(fork)
@@ -2064,10 +2051,10 @@ private final class InterpreterImages {
         let libraries = InterpreterLibraries()
         libraries.define(in: &imports, store: store)
         if let continuation {
-            let rewind = ProcessBridge(fork: continuation)
+            let rewind = try InterpreterParentFork(resuming: continuation, host: host, libraries: libraries)
             rewind.link(to: &imports, store: store)
             let instance = try continuation.restore(store: store, imports: imports, libraries: libraries)
-            return Prepared { try withExtendedLifetime(libraries) { try rewind.resume(instance, wasi: wasi) } }
+            return Prepared { try withExtendedLifetime(libraries) { try rewind.run(instance) } }
         }
         let parent = source.map { InterpreterParentFork(image: $0, host: host, libraries: libraries) }
         parent?.link(to: &imports, store: store)

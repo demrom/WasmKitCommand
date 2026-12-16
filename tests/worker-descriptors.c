@@ -202,7 +202,46 @@ int ashell_worker_submit_indexed_spawn_with_setup(const char *const *argv, const
     return ashell_worker_submit_indexed_spawn(argv, cwd, env, slots, count, directory, image, job, pid);
 }
 
+// Run each fork through the exported prepare and resume boundary. The guest
+// waits for its own child, so each level must return a distinct receipt.
+static int fork_status[2];
+static int fork_depth;
+
+int ashell_worker_submit_indexed_fork(const char *const *argv, const char *cwd,
+        const char *const *env, const struct grant_slot *slots, size_t count,
+        int directory, int image, int checkpoint, void **job, int *pid) {
+    (void)cwd;
+    (void)env;
+    int (*prepare)(int, int, void **) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_prepare_indexed_fork");
+    int (*run)(int, char **, void *, const int *, const char *const *, ptrdiff_t, int) =
+        dlsym(RTLD_DEFAULT, "wasmkit_with_indexed_process_grant");
+    void (*release)(void *) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_release_indexed_fork");
+    assert(prepare && run && release && fork_depth < 2 && count <= 8);
+    int records[24];
+    const char *labels[8];
+    for (size_t i = 0; i < count; ++i) {
+        records[3*i] = slots[i].entry.fd;
+        records[3*i+1] = slots[i].entry.slot;
+        records[3*i+2] = slots[i].entry.flags;
+        labels[i] = slots[i].label;
+    }
+    void *state = NULL;
+    assert(prepare(image, checkpoint, &state) == 0 && state);
+    int level = fork_depth++;
+    int code = run(2, (char **)argv, state, records, labels, count, directory);
+    --fork_depth;
+    release(state);
+    fork_status[level] = (code & 255) << 8;
+    *job = &fork_status[level];
+    *pid = 43 + level;
+    return 0;
+}
+
 int ashell_worker_reap_indexed_fork(void *job, int *status) {
+    if (job == &fork_status[0] || job == &fork_status[1]) {
+        *status = *(int *)job;
+        return 1;
+    }
     struct pending_spawn *pending = job;
     int (*prepare)(int, int, void **) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_prepare_indexed_spawn");
     int (*run)(int, char **, void *, const int *, const char *const *, ptrdiff_t, int) =
@@ -233,6 +272,7 @@ int ashell_worker_reap_indexed_fork(void *job, int *status) {
 }
 
 void ashell_worker_release_indexed_fork(void *job) {
+    if (job == &fork_status[0] || job == &fork_status[1]) return;
     struct pending_spawn *pending = job;
     if (pending->image >= 0) close(pending->image);
     close(pending->directory);
