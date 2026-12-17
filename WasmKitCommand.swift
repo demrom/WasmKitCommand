@@ -955,6 +955,8 @@ private func withHeldAOTBytes<T>(_ bytes: UnsafeRawBufferPointer, _ body: (CInt)
 }
 
 private let maximumFileActions = 4096
+private let spawnOpenAction: UInt32 = 6
+private let spawnActionErrnoBase: CInt = 0x10000
 
 private struct ProcessInput<M: GuestMemory> {
     let memory: M
@@ -978,6 +980,16 @@ private struct ProcessInput<M: GuestMemory> {
             }
         }
     }
+    func openAction(_ address: UInt32) throws -> (path: String, flags: UInt32, mode: UInt32) {
+        guard address != 0 else { throw WASIAbi.Errno.EFAULT }
+        let fields = try memory.withUnsafeMutableBufferPointer(offset: UInt(address), count: 16) { bytes in
+            (0..<4).map { UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: $0 * 4, as: UInt32.self)) }
+        }
+        guard fields[1] > 0 else { throw WASIAbi.Errno.ENOENT }
+        guard fields[1] < PATH_MAX else { throw WASIAbi.Errno.ENAMETOOLONG }
+        return (try string(fields[0], fields[1]), fields[2], fields[3])
+    }
+
     func vector(_ address: UInt32, _ count: UInt32) throws -> [String] {
         guard count <= 4096 else { throw WASIAbi.Errno.E2BIG }
         let entries = try memory.withUnsafeMutableBufferPointer(offset: UInt(address), count: Int(count) * 8) { bytes in
@@ -1115,36 +1127,110 @@ private final class AOTHost {
             actions.removeLast(3)
         }
         guard actions.count <= maximumFileActions else { throw WASIAbi.Errno.E2BIG }
+        let tagsActionErrors = actions.contains { $0.0 == spawnOpenAction }
         let pid = try wasi.withProcessExecutable(directory: args[0], path: path) { image in
-            try wasi.withExactProcessSnapshot { entries, cwd in
-                var slots = Dictionary(uniqueKeysWithValues: entries.map { ($0.slot, $0) })
-                let limit = slots[WASIBridgeToHost.processRootRecordSlot] == nil
-                    ? WASIBridgeToHost.processRootRecordSlot : WASIBridgeToHost.processRootSelector
-                // File actions run in order, before close-on-exec. Duplication
-                // retains the open description but does not grant another preopen.
-                for (operation, source, target) in actions {
-                    guard operation == 1 || operation == 2 else { throw WASIAbi.Errno.ENOTSUP }
-                    guard source < limit else { throw WASIAbi.Errno.EBADF }
-                    if operation == 2 {
-                        // POSIX spawn ignores a close of an already closed, in-range descriptor.
-                        slots.removeValue(forKey: source)
-                    } else {
-                        guard target < limit, let entry = slots[source] else { throw WASIAbi.Errno.EBADF }
-                        let kind: WASIBridgeToHost.InheritedDescriptor.Kind
-                        if source != target, case .directory = entry.kind { kind = .directory(preopen: nil) }
-                        else { kind = entry.kind }
-                        slots[target] = .init(descriptor: entry.descriptor, slot: target, closeOnExec: false,
-                                              kind: kind, guestAccess: entry.guestAccess)
-                    }
+            do {
+                return try withFileActions(actions, input: input) { slots, cwd in
+                    let inherited = slots.values.filter { !$0.closeOnExec }.sorted { $0.slot < $1.slot }
+                    guard inherited.count <= 256 else { throw WASIAbi.Errno.E2BIG }
+                    return try submitIndexed(inherited, cwd: cwd, arguments: ["wasmkit"] + argv, environment: env,
+                                             image: image, checkpoint: nil, setup: setup)
                 }
-                let inherited = slots.values.filter { !$0.closeOnExec }.sorted { $0.slot < $1.slot }
-                guard inherited.count <= 256 else { throw WASIAbi.Errno.E2BIG }
-                return try submitIndexed(inherited, cwd: cwd, arguments: ["wasmkit"] + argv, environment: env,
-                                         image: image, checkpoint: nil, setup: setup)
+            } catch let error as WASIAbi.Errno where tagsActionErrors || error == .ENOENT {
+                // Lookup succeeded. The SDK must not search again or fall back
+                // to the stock shell after actions or admission failed.
+                return -spawnActionErrnoBase - CInt(error.rawValue)
             }
         }
+        if pid < 0 { return pid }
         try write([UInt32(bitPattern: pid)], at: args[9], in: memory)
         return 0
+    }
+
+    private typealias Descriptor = WASIBridgeToHost.InheritedDescriptor
+
+    private func withFileActions<M: GuestMemory, Result>(
+        _ actions: [(UInt32, UInt32, UInt32)], input: ProcessInput<M>, native: Bool = false,
+        _ body: ([UInt32: Descriptor], CInt?) throws -> Result
+    ) throws -> Result {
+        try wasi.withExactProcessSnapshot { entries, cwd in
+            var slots = Dictionary(uniqueKeysWithValues: entries.map { ($0.slot, $0) })
+            let root = WASIBridgeToHost.processRootRecordSlot
+            let limit = slots[root] == nil ? root : WASIBridgeToHost.processRootSelector
+            var opened: Set<CInt> = []
+            var redirected: Set<UInt32> = []
+            defer { for fd in opened { _ = close(fd) } }
+            func remove(_ slot: UInt32) {
+                guard let removed = slots.removeValue(forKey: slot), opened.contains(removed.descriptor),
+                      !slots.values.contains(where: { $0.descriptor == removed.descriptor }) else { return }
+                _ = opened.remove(removed.descriptor)
+                _ = close(removed.descriptor)
+            }
+            for (operation, source, target) in actions {
+                switch operation {
+                case 1:
+                    guard source < limit, target < limit, let entry = slots[source] else { throw WASIAbi.Errno.EBADF }
+                    let kind: Descriptor.Kind
+                    if source != target, case .directory = entry.kind { kind = .directory(preopen: nil) }
+                    else { kind = entry.kind }
+                    redirected.insert(target)
+                    if source != target { remove(target) }
+                    slots[target] = .init(descriptor: entry.descriptor, slot: target, closeOnExec: false,
+                                          kind: kind, guestAccess: entry.guestAccess)
+                case 2:
+                    guard source < limit else { throw WASIAbi.Errno.EBADF }
+                    remove(source)
+                case spawnOpenAction:
+                    guard target < limit else { throw WASIAbi.Errno.EBADF }
+                    redirected.insert(target)
+                    remove(target)
+                    let action = try input.openAction(source)
+                    let (directory, path) = try spawnOpenPath(action.path, slots: slots, cwd: cwd)
+                    let flags = try processOpenFlags(action.flags)
+                    let mode = try flags.oflags.contains(.CREAT) ? creationMode(action.mode) : 0
+                    let entry = try wasi.openSpawnFile(directory: directory, path: path, oflags: flags.oflags,
+                        accessMode: flags.access, fdflags: flags.fdflags, symlinkFollow: flags.follow, mode: mode, target: target)
+                    opened.insert(entry.descriptor)
+                    slots[target] = entry
+                default:
+                    throw WASIAbi.Errno.ENOTSUP
+                }
+            }
+            // Stock native commands receive only the three streams today.
+            // Intermediate extra slots are valid; silently dropping a final
+            // redirection would misrepresent a successful file action.
+            if native, redirected.contains(where: { $0 > 2 && slots[$0]?.closeOnExec == false }) {
+                throw WASIAbi.Errno.ENOTSUP
+            }
+            return try body(slots, cwd)
+        }
+    }
+
+    private func spawnOpenPath(_ path: String, slots: [UInt32: Descriptor], cwd: CInt?) throws -> (UInt32, String) {
+        let root = WASIBridgeToHost.processRootRecordSlot
+        guard path.hasPrefix("/") else {
+            guard cwd != nil else { throw WASIAbi.Errno.EBADF }
+            return (root, path)
+        }
+        let absolute = path.utf8.drop(while: { $0 == 47 })
+        var best: (slot: UInt32, length: Int, remainder: String)?
+        for entry in slots.values {
+            guard case .directory(let label?) = entry.kind, label.hasPrefix("/") else { continue }
+            let prefix = label.utf8.dropFirst()
+            guard absolute.starts(with: prefix) else { continue }
+            let suffix = absolute.dropFirst(prefix.count)
+            guard prefix.isEmpty || suffix.isEmpty || suffix.first == 47 else { continue }
+            let relative = String(decoding: suffix.drop(while: { $0 == 47 }), as: UTF8.self)
+            let slot = entry.slot == root ? WASIBridgeToHost.processRootSelector : entry.slot
+            if let best {
+                if best.length > prefix.count { continue }
+                if best.length == prefix.count, entry.slot != root,
+                   best.slot == WASIBridgeToHost.processRootSelector || best.slot <= slot { continue }
+            }
+            best = (slot, prefix.count, relative.isEmpty ? "." : relative)
+        }
+        guard let best else { throw WASIAbi.Errno.EACCES }
+        return (best.slot, best.remainder)
     }
 
     func readExec(_ args: [UInt32], in memory: some GuestMemory) throws -> ([UInt8], WASIBridgeToHost.ProcessImageInputs) {
@@ -1254,30 +1340,21 @@ private final class AOTHost {
               let reap = dlsym(global, "ashell_wasi_reap_stock"),
               let release = dlsym(global, "ashell_wasi_release_stock"),
               let signal = dlsym(global, "ashell_wasi_signal_stock") else { throw WASIAbi.Errno.ENOTSUP }
+        if actions.contains(where: { $0.0 == spawnOpenAction }) {
+            typealias Check = @convention(c) (UnsafePointer<CChar>) -> CInt
+            guard let check = dlsym(global, "ashell_wasi_check_stock_command") else { throw WASIAbi.Errno.ENOTSUP }
+            let error = path.withCString { unsafeBitCast(check, to: Check.self)($0) }
+            guard error == 0 else { throw aotErrno(error) }
+        }
         typealias Submit = @convention(c) (UnsafePointer<CChar>, CInt, UnsafePointer<UnsafePointer<CChar>?>,
             UnsafePointer<UnsafePointer<CChar>?>, UnsafePointer<CInt>, UnsafeMutablePointer<UnsafeMutableRawPointer?>,
             UnsafeMutablePointer<CInt>) -> CInt
         return try WorkerDescriptors.withoutCancellation {
-            try wasi.withExactProcessSnapshot { entries, cwd in
+            try withFileActions(actions, input: input, native: true) { slots, cwd in
                 guard let cwd else { throw WASIAbi.Errno.ENOTSUP }
-                typealias Stream = (entry: WASIBridgeToHost.InheritedDescriptor, closeOnExec: Bool)
-                var slots = Dictionary(uniqueKeysWithValues: entries.compactMap { entry -> (UInt32, Stream)? in
-                    if case .directory = entry.kind { return nil }
-                    return (entry.slot, (entry, entry.closeOnExec))
-                })
-                for (operation, source, target) in actions {
-                    guard let descriptor = slots[source] else { throw WASIAbi.Errno.EBADF }
-                    switch operation {
-                    case 1:
-                        guard target <= 2 else { throw WASIAbi.Errno.ENOTSUP }
-                        slots[target] = (descriptor.entry, false)
-                    case 2: slots.removeValue(forKey: source)
-                    default: throw WASIAbi.Errno.EINVAL
-                    }
-                }
                 let streams = try (UInt32(0)...2).map { slot -> CInt in
-                    guard let stream = slots[slot], !stream.closeOnExec else { throw WASIAbi.Errno.EBADF }
-                    return try nativeStream(stream.entry, slot: slot)
+                    guard let entry = slots[slot], !entry.closeOnExec else { throw WASIAbi.Errno.EBADF }
+                    return try nativeStream(entry, slot: slot)
                 }
                 var receipt: UnsafeMutableRawPointer?
                 var pid: CInt = 0
@@ -1393,7 +1470,9 @@ private final class AOTHost {
         return requested & ~UInt32(mask)
     }
 
-    private func createFile(directory: UInt32, path: String, flags: UInt32, mode: UInt32) throws -> CInt {
+    private func processOpenFlags(_ flags: UInt32) throws
+        -> (oflags: WASIAbi.Oflags, access: FileAccessMode, fdflags: WASIAbi.Fdflags, follow: Bool)
+    {
         // WASI SDK 34 fcntl.h encodes Preview 1 fdflags in the low five
         // bits and oflags at bit 12. Never pass these through as Darwin flags.
         guard flags & ~UInt32(0x1f00_f01f) == 0 else { throw WASIAbi.Errno.EINVAL }
@@ -1404,10 +1483,15 @@ private final class AOTHost {
         case 0x1400_0000: access = [.read, .write]
         default: throw WASIAbi.Errno.EINVAL
         }
+        return (.init(rawValue: (flags >> 12) & 15), access,
+                .init(rawValue: UInt16(flags & 31)), flags & 0x0100_0000 == 0)
+    }
+
+    private func createFile(directory: UInt32, path: String, flags: UInt32, mode: UInt32) throws -> CInt {
+        let open = try processOpenFlags(flags)
         let fd = try wasi.openProcessFile(directory: directory, path: path,
-            oflags: .init(rawValue: (flags >> 12) & 15), accessMode: access,
-            fdflags: .init(rawValue: UInt16(flags & 31)), symlinkFollow: flags & 0x0100_0000 == 0,
-            mode: creationMode(mode))
+            oflags: open.oflags, accessMode: open.access, fdflags: open.fdflags,
+            symlinkFollow: open.follow, mode: creationMode(mode))
         return CInt(bitPattern: fd)
     }
 
