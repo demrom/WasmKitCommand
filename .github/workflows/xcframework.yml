@@ -68,8 +68,9 @@ jobs:
           shasum -a 256 WasmKitCommand.xcframework.zip | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: ${{ !github.event.repository.fork }}
+        if: github.repository == 'demrom/WasmKitCommand' && github.event_name == 'push' && github.ref == 'refs/heads/ci/phone-addopen-1x5dk'
         with:
           path: WasmKitCommand.xcframework.zip
           archive: false
+          retention-days: 1
           if-no-files-found: error
