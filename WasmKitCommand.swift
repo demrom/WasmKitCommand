@@ -2376,6 +2376,15 @@ private func runWasmKit(
             }
             let exitCode = try WorkerDescriptors.run(arguments: arguments, environment: environment, exact: exact,
                                                        indexedSceneRoot: needsExact) { wasi, allowTTY in
+                // The bridge now owns its copies. A parked writer would prevent
+                // the child from seeing EOF after both guests close their writers.
+                if let state = (fork as AnyObject?) ?? spawn,
+                   let finish = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ashell_worker_finish_indexed_grant") {
+                    WorkerDescriptors.withoutCancellation {
+                        typealias Finish = @convention(c) (UnsafeMutableRawPointer) -> Void
+                        unsafeBitCast(finish, to: Finish.self)(Unmanaged.passUnretained(state).toOpaque())
+                    }
+                }
                 let host = AOTHost(wasi: wasi, fork: fork, arguments: args,
                                    environment: environment.map { "\($0.key)=\($0.value)" })
                 let runner = InterpreterImages(host: host, tty: tty, exact: exact != nil || wasi.hasProcessWorkingDirectory,
