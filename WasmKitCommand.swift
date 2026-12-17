@@ -565,134 +565,32 @@ private final class InterpreterParentFork {
 }
 
 private final class ProcessBridge {
-    private struct Capture {
-        let data: UInt32
-        let length: UInt32
-        let stack: UInt32
-    }
+    private let fork: IndexedWasmKitFork
+    private var delivered = false
 
-    private let image: [UInt8]?
-    private let digest: [UInt8]
-    private let arguments: [String]
-    private let environment: [String]
-    private let children = IndexedWorkerChildren()
-    private var running = false
-    private var capture: Capture?
-    private var rewindResult: (Capture, CInt)?
-
-    init(image: [UInt8]? = nil, arguments: [String] = [], environment: [String] = []) {
-        self.image = image
-        self.digest = image.map { Array(SHA256.hash(data: $0)) } ?? []
-        self.arguments = arguments
-        self.environment = environment
+    init(fork: IndexedWasmKitFork) {
+        self.fork = fork
     }
 
     func link(to imports: inout Imports, store: Store) {
         imports.define(module: "ashell_v1", name: "process_fork",
             Function(store: store, parameters: [.i32, .i32], results: [.i32]) { caller, args in
-                guard self.running, let instance = caller.instance else { return [.i32(UInt32(bitPattern: -58))] }
-                return [.i32(UInt32(bitPattern: try self.fork(instance, data: args[0].i32, length: args[1].i32)))]
+                guard !self.delivered, args == [.i32(self.fork.data), .i32(self.fork.length)],
+                      let exports = caller.instance?.exports,
+                      let state = exports[function: "asyncify_get_state"], try state.invoke() == [.i32(2)],
+                      let stop = exports[function: "asyncify_stop_rewind"] else { throw POSIXError(.ENOEXEC) }
+                try stop.invoke()
+                self.delivered = true
+                return [.i32(0)]
             })
-        imports.define(module: "ashell_v1", name: "process_wait",
-            Function(store: store, parameters: [.i32, .i32, .i32], results: [.i32]) { caller, args in
-                guard self.running else { return [.i32(UInt32(bitPattern: -58))] }
-                let result: CInt
-                do {
-                    result = try self.wait(CInt(bitPattern: args[0].i32), flags: args[1].i32,
-                                           output: args[2].i32, memory: caller.instance?.exports[memory: "memory"])
-                } catch let error as WASIAbi.Errno {
-                    result = -CInt(error.rawValue)
-                } catch {
-                    result = -CInt(WASIAbi.Errno.EFAULT.rawValue)
-                }
-                return [.i32(UInt32(bitPattern: result))]
-            })
-    }
-
-    private func wait(_ selector: CInt, flags: UInt32, output: UInt32, memory: Memory?) throws -> CInt {
-        let noHang: UInt32 = 1, peek: UInt32 = 2, stopped: UInt32 = 4, continued: UInt32 = 8
-        guard flags & ~(noHang | peek | stopped | continued) == 0 else { throw WASIAbi.Errno.EINVAL }
-        guard selector > 0 || selector == -1 else { throw WASIAbi.Errno.ENOTSUP }
-        let readiness = flags & peek != 0
-        if !readiness {
-            guard let memory, output != 0 else { throw WASIAbi.Errno.EFAULT }
-            // Validate before querying a consuming broker operation.
-            try memory.withUnsafeMutableBufferPointer(offset: UInt(output), count: 4) { _ in }
-        }
-        let requestedEvents = flags & (stopped | continued)
-        let events = readiness ? requestedEvents | stopped | peek : requestedEvents
-        typealias Control = @convention(c) (CInt, CInt, CInt) -> CInt
-        typealias Poll = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<CInt>) -> CInt
-        let scope = UnsafeMutableRawPointer(bitPattern: -2)
-        let control = dlsym(scope, "ashell_worker_process_control").map { unsafeBitCast($0, to: Control.self) }
-        let poll = dlsym(scope, "ashell_worker_poll_indexed_fork").map { unsafeBitCast($0, to: Poll.self) }
-        while true {
-            let ids = selector == -1 ? children.receipts.keys.sorted() : [selector]
-            var pending = false
-            for pid in ids {
-                guard let child = children.receipts[pid] else { continue }
-                var status: CInt = 0
-                if events != 0 {
-                    guard let control else { throw WASIAbi.Errno.ENOTSUP }
-                    let event = WorkerDescriptors.withoutCancellation { control(15, pid, CInt(events)) }
-                    if event > 0 {
-                        // The guest's waitpid layer maps the raw Darwin stop/continue codes.
-                        if !readiness { try writeStatus(event, to: output, in: memory) }
-                        return pid
-                    }
-                    if event < 0 && event != -ESRCH && event != -ECHILD { throw aotErrno(-event) }
-                }
-                let result: CInt
-                if readiness {
-                    guard let poll else { throw WASIAbi.Errno.ENOTSUP }
-                    result = WorkerDescriptors.withoutCancellation { poll(child.handle, &status) }
-                } else {
-                    result = WorkerDescriptors.withoutCancellation { child.reap(child.handle, &status) }
-                }
-                if result == 0 { pending = true; continue }
-                if result == 1 {
-                    if !readiness {
-                        try writeStatus(status, to: output, in: memory)
-                        children.receipts.removeValue(forKey: pid)
-                    }
-                    return pid
-                }
-                if result == -ESRCH || result == -ECHILD {
-                    if !readiness { children.receipts.removeValue(forKey: pid) }
-                    continue
-                }
-                throw result < 0 ? aotErrno(-result) : WASIAbi.Errno.EIO
-            }
-            guard pending else { throw WASIAbi.Errno.ECHILD }
-            if readiness || flags & noHang != 0 { return 0 }
-            usleep(10000)
-        }
     }
 
     func resume(_ instance: Instance, wasi: WASIBridgeToHost) throws -> UInt32 {
         guard let rewind = instance.exports[function: "asyncify_start_rewind"] else { throw POSIXError(.ENOEXEC) }
         try rewind.invoke([.i32(fork.data)])
         let status = try wasi.start(instance)
-        guard rewindResult == nil else { throw POSIXError(.ENOEXEC) }
+        guard delivered else { throw POSIXError(.ENOEXEC) }
         return status
-    }
-
-    private func submit(_ instance: Instance, saved: Capture, wasi: WASIBridgeToHost) throws -> CInt {
-        guard let image else { throw WASIAbi.Errno.ENOTSUP }
-        let snapshot = try instance.captureIndexedForkStore(imageSHA256: digest)
-        try snapshot.validateAsyncifyRewind(data: saved.data, length: saved.length, stackPointer: saved.stack)
-        var checkpoint = Array("ASW1".utf8)
-        for word in [saved.data, saved.length, saved.stack] {
-            var bits = word.littleEndian
-            withUnsafeBytes(of: &bits) { checkpoint.append(contentsOf: $0) }
-        }
-        checkpoint += snapshot.encode()
-        return try image.withUnsafeBytes { bytes in
-            try checkpoint.withUnsafeBytes {
-                try children.submit(wasi: wasi, arguments: arguments, environment: environment,
-                                    image: bytes, checkpoint: $0)
-            }
-        }
     }
 }
 
@@ -949,8 +847,7 @@ private final class AOTHost {
         preview1 = wasi.wasiHostModules(AOTMemory.self)["wasi_snapshot_preview1"]?.functions ?? [:]
     }
 
-    func submit(wasi: WASIBridgeToHost, arguments: [String], environment: [String],
-                image: UnsafeRawBufferPointer, checkpoint: UnsafeRawBufferPointer) throws -> CInt {
+    func submit(image: UnsafeRawBufferPointer, checkpoint: UnsafeRawBufferPointer) throws -> CInt {
         let global = UnsafeMutableRawPointer(bitPattern: -2)
         guard let submit = dlsym(global, "ashell_worker_submit_indexed_fork"),
               let reap = dlsym(global, "ashell_worker_reap_indexed_fork"),
@@ -1001,8 +898,8 @@ private final class AOTHost {
                                     release: unsafeBitCast(release, to: AOTWorkerChild.Release.self), jobEvent: jobEvent)
                                 // The app publishes a positive, reserved PID only after commit.
                                 // A retained receipt keeps that ID live until it is reaped or released.
-                                guard pid > 0, receipts[pid] == nil else { throw WASIAbi.Errno.EIO }
-                                receipts[pid] = child
+                                guard pid > 0, children[pid] == nil else { throw WASIAbi.Errno.EIO }
+                                children[pid] = child
                                 return pid
                             }
                         }
