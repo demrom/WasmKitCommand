@@ -37,6 +37,27 @@ On macOS, use Swift 6.3 or newer and `wasm-tools` to check the normal command wi
 bash tests/worker-descriptors.sh "$(mktemp -d)"
 ```
 
+## Load a Wasm library in the interpreter
+
+The interpreter exposes two optional `ashell_v1` functions. Use them only with trusted wasm32 libraries built for the command. A library shares the command's memory, function table and privileges. There is no native library lookup.
+
+* `library_open(bytes, length) -> handle` takes the contents of a guest file. The command exports `memory`, `malloc` and a growable `__indirect_function_table`. The interpreter reserves space, links the module, then calls `__wasm_apply_data_relocs` and `__wasm_call_ctors` if present.
+* `library_symbol(handle, name, length) -> index` looks up an exported function by its UTF-8 name. It reuses a nonzero table index for the same function or allocates one if needed. Keep the index for subsequent calls.
+
+All arguments and results are i32. Zero indicates a refused request or a missing function. A malformed module, missing import or failed initializer can trap the command. Libraries live until the process exits or replaces its image. Nested loads during initialization are unsupported.
+
+This supports LLVM's `dylink.0` memory info subsection, `env` exports and `GOT.mem` references to data in the executable. The interpreter retains at most 64 libraries and 4 MiB of module bytes and placement records in total. The existing checkpoint size limit still applies. With libraries loaded, an `ASW1` checkpoint stores a `DLK1` block before the snapshot. The child relinks the recorded bytes at the same offsets before restoring the parent's state. Commands without libraries retain the original layout.
+
+To test in an indexed worker, build both fixtures with `wasm-tools parse` and pass the compiled library on standard input.
+
+```sh
+wasm-tools parse tests/library.wat -o library.wasm
+wasm-tools parse tests/library-fork.wat -o library-fork.wasm
+wasmkit library-fork.wasm < library.wasm
+```
+
+The test exits with status 0 if the parent and child both get 42 from the same saved function pointer after fork. The guest clears the original library buffer before taking the snapshot.
+
 ## Native exec in an indexed worker
 
 When a forked command calls exec, the process overlay tries a held WASI image first. For a registered native command it calls `process_spawn` with flag `0x04` set and no file actions (5 for a name lookup, 4 for a path). The worker must provide `ashell_worker_stage_native_exec`. The interpreter or JavaScriptCore unwinds before the registered root starts the new image. A missing hook returns `ENOTSUP`. This path needs the three standard streams and a retained working directory. Extra open files without close-on-exec are unsupported.
