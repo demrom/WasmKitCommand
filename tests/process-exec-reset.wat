@@ -1,0 +1,22 @@
+(module
+  (import "ashell_v1" "process_control" (func $poll (param i32 i32 i32) (result i32)))
+  (import "ashell_v1" "process_exec_at" (func $exec (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "next.wasm")
+  (data (i32.const 32) "\10\00\00\00\09\00\00\00")
+  (func $replace (param $size i32) (result i32)
+    (call $exec (i32.const 2) (i32.const 16) (local.get $size)
+      (i32.const 32) (i32.const 1) (i32.const 0) (i32.const 0)))
+  (func (export "_start")
+    (if (call $poll (i32.const 12) (i32.const 0) (i32.const 1)) (then (call $exit (i32.const 103))))
+    ;; A failed lookup must leave the current subscription in place.
+    (if (i32.ne (call $replace (i32.const 4)) (i32.const -44)) (then (call $exit (i32.const 104))))
+    (if (i32.ne (call $poll (i32.const 12) (i32.const 0) (i32.const 1)) (i32.const 1))
+      (then (call $exit (i32.const 105))))
+    ;; If the worker rejects the reset, the running guest can retry exec.
+    (if (i32.ne (call $replace (i32.const 9)) (i32.const -28)) (then (call $exit (i32.const 108))))
+    (if (i32.ne (call $poll (i32.const 12) (i32.const 0) (i32.const 1)) (i32.const 1))
+      (then (call $exit (i32.const 109))))
+    (drop (call $replace (i32.const 9)))
+    (call $exit (i32.const 106))))

@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -143,4 +144,196 @@ fail:
     if (alias >= 0) close(alias);
     if (file >= 0) close(file);
     return result;
+}
+
+// Stand in for the external worker broker. The child runs through the public
+// spawn exports with no continuation and only its inherited grant.
+struct grant_slot {
+    struct process_descriptor entry;
+    const char *label;
+};
+
+// Own the submitted inputs until wait, after all borrowed Swift buffers expire.
+struct pending_spawn {
+    int image, directory, records[6], interrupted;
+    char *argv[4], *label, *environment;
+};
+
+static int copy_fd(int fd) {
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 5);
+    assert(copy >= 0);
+    return copy;
+}
+
+int ashell_worker_submit_indexed_spawn(const char *const *argv, const char *cwd,
+        const char *const *env, const struct grant_slot *slots, size_t count,
+        int directory, int image, void **job, int *pid) {
+    (void)cwd;
+    assert(!strcmp(argv[0], "wasmkit") && !strcmp(argv[1], "alias") && !strcmp(argv[2], "two words") && !argv[3]);
+    assert(!strcmp(env[0], "K=V") && !env[1]);
+    assert(count == 2 && slots[0].entry.slot == 2 && !strcmp(slots[0].label, "."));
+    assert(slots[1].entry.slot == 7 && !(slots[1].entry.flags & FD_CLOEXEC));
+    struct pending_spawn *pending = calloc(1, sizeof *pending);
+    assert(pending);
+    pending->image = copy_fd(image);
+    pending->directory = copy_fd(directory);
+    for (size_t i = 0; i < 3; i++) {
+        pending->argv[i] = strdup(argv[i]);
+        assert(pending->argv[i]);
+    }
+    pending->environment = strdup(env[0]);
+    assert(pending->environment);
+    pending->label = strdup(slots[0].label);
+    assert(pending->label && !slots[1].label);
+    for (size_t i = 0; i < count; i++) {
+        pending->records[3*i] = copy_fd(slots[i].entry.fd);
+        pending->records[3*i+1] = slots[i].entry.slot;
+        pending->records[3*i+2] = slots[i].entry.flags;
+    }
+    *job = pending;
+    *pid = 42;
+    return 0;
+}
+
+int ashell_worker_submit_indexed_spawn_with_setup(const char *const *argv, const char *cwd,
+        const char *const *env, const struct grant_slot *slots, size_t count,
+        int directory, int image, const uint32_t setup[6], void **job, int *pid) {
+    const uint32_t expected[] = {1, 0, 2, 0, 1, 0};
+    assert(setup && !memcmp(setup, expected, sizeof expected));
+    return ashell_worker_submit_indexed_spawn(argv, cwd, env, slots, count, directory, image, job, pid);
+}
+
+// Run each fork through the exported prepare and resume boundary. The guest
+// waits for its own child, so each level must return a distinct receipt.
+static int fork_status[2];
+static int fork_depth;
+
+int ashell_worker_submit_indexed_fork(const char *const *argv, const char *cwd,
+        const char *const *env, const struct grant_slot *slots, size_t count,
+        int directory, int image, int checkpoint, void **job, int *pid) {
+    (void)cwd;
+    (void)env;
+    int (*prepare)(int, int, void **) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_prepare_indexed_fork");
+    int (*run)(int, char **, void *, const int *, const char *const *, ptrdiff_t, int) =
+        dlsym(RTLD_DEFAULT, "wasmkit_with_indexed_process_grant");
+    void (*release)(void *) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_release_indexed_fork");
+    assert(prepare && run && release && fork_depth < 2 && count <= 8);
+    int records[24];
+    const char *labels[8];
+    for (size_t i = 0; i < count; ++i) {
+        records[3*i] = slots[i].entry.fd;
+        records[3*i+1] = slots[i].entry.slot;
+        records[3*i+2] = slots[i].entry.flags;
+        labels[i] = slots[i].label;
+    }
+    void *state = NULL;
+    assert(prepare(image, checkpoint, &state) == 0 && state);
+    int level = fork_depth++;
+    int code = run(2, (char **)argv, state, records, labels, count, directory);
+    --fork_depth;
+    release(state);
+    fork_status[level] = (code & 255) << 8;
+    *job = &fork_status[level];
+    *pid = 43 + level;
+    return 0;
+}
+
+int ashell_worker_signal_indexed_fork(void *job, int number) {
+    struct pending_spawn *pending = job;
+    if (number != SIGINT) return ENOTSUP;
+    pending->interrupted = 1;
+    return 0;
+}
+
+int ashell_worker_reap_indexed_fork(void *job, int *status) {
+    if (job == &fork_status[0] || job == &fork_status[1]) {
+        *status = *(int *)job;
+        return 1;
+    }
+    struct pending_spawn *pending = job;
+    assert(pending->interrupted);
+    int (*prepare)(int, int, void **) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_prepare_indexed_spawn");
+    int (*run)(int, char **, void *, const int *, const char *const *, ptrdiff_t, int) =
+        dlsym(RTLD_DEFAULT, "wasmkit_with_spawn_process_grant");
+    void (*release)(void *) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_release_indexed_spawn");
+    assert(prepare && run && release);
+    void *state = NULL;
+    int error = prepare(pending->image, -1, &state);
+    close(pending->image);
+    pending->image = -1;
+    assert(!error && state);
+    const char *labels[] = {pending->label, NULL};
+    // The test host reads its environment through NSProcessInfo. Temporarily
+    // install the submitted variable while the delayed child is running.
+    const char *old = getenv("K");
+    char *saved = old ? strdup(old) : NULL;
+    assert(!old || saved);
+    assert(!putenv(pending->environment));
+    *status = run(3, pending->argv, state, pending->records, labels, 2, pending->directory) << 8;
+    if (saved) {
+        assert(!setenv("K", saved, 1));
+        free(saved);
+    } else {
+        assert(!unsetenv("K"));
+    }
+    release(state);
+    return 1;
+}
+
+void ashell_worker_release_indexed_fork(void *job) {
+    if (job == &fork_status[0] || job == &fork_status[1]) return;
+    struct pending_spawn *pending = job;
+    if (pending->image >= 0) close(pending->image);
+    close(pending->directory);
+    close(pending->records[0]);
+    close(pending->records[3]);
+    free(pending->label);
+    free(pending->environment);
+    for (size_t i = 0; i < 3; i++) free(pending->argv[i]);
+    free(pending);
+}
+
+int ashell_scene_open_indexed_preopens(int *cwd, int *root) {
+    *cwd = open("cwd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (*cwd < 0) return errno;
+    *root = openat(*cwd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (*root >= 0) return 0;
+    int error = errno;
+    close(*cwd);
+    return error;
+}
+
+// A worker can receive an interrupt between polls and during an exec lookup.
+int ashell_worker_process_control(int operation, int target, int value) {
+    static int interest, pending;
+    if (operation != 12) return -ENOTSUP;
+    if (getenv("TEST_LEGACY_WORKER")) return -EINVAL;
+    if (target || value < 0 || value > 3) return -EINVAL;
+    // Reject the first unsubscribe without consuming the caller's signal.
+    static int rejected;
+    if (interest && !value && !rejected) {
+        rejected = 1;
+        return -EINVAL;
+    }
+    // A directed INT just before the new image's first poll must be
+    // rejected unless the previous subscription leaked across exec.
+    if (interest & 1) pending |= 1;
+    int delivered = pending;
+    pending = 0;
+    interest = value;
+    if (interest & 1) pending |= 1;
+    return delivered;
+}
+
+int ashell_host_process_control(int operation, int target, int value) {
+    // A scene sharing the process must never consume the worker's poll.
+    if (operation == 12) return -EINVAL;
+    static int mask = 0022;
+    if (operation == 0) return getpid();
+    if (operation != 7) return -ENOTSUP;
+    if (target == 1 && value == 0) return mask;
+    if (target != 0) return -EINVAL;
+    int previous = mask;
+    mask = value & 0777;
+    return previous;
 }

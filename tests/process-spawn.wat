@@ -1,0 +1,62 @@
+(module
+  (import "ashell_v1" "process_spawn_at"
+    (func $spawn (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "ashell_v1" "process_kill" (func $kill (param i32 i32) (result i32)))
+  (import "ashell_v1" "process_wait" (func $wait (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "child.wasm")
+  (data (i32.const 32) "alias")
+  (data (i32.const 40) "two words")
+  (data (i32.const 56) "K=V")
+  (data (i32.const 64) "\20\00\00\00\05\00\00\00\28\00\00\00\09\00\00\00")
+  (data (i32.const 80) "\38\00\00\00\03\00\00\00")
+  ;; Duplicate a close-on-exec slot before closing another in the child.
+  (data (i32.const 96) "\01\00\00\00\08\00\00\00\07\00\00\00\02\00\00\00\09\00\00\00\00\00\00\00")
+  (data (i32.const 184) "\d0\00\00\00\01\00\00\00")
+  ;; POSIX permits closing the same in-range number twice.
+  (data (i32.const 120) "\02\00\00\00\09\00\00\00\00\00\00\00")
+  ;; The SDK appends group, blocked and ignored signal words to file actions.
+  (data (i32.const 132) "\03\00\00\00\01\00\00\00\00\00\00\00")
+  (data (i32.const 144) "\04\00\00\00\02\00\00\00\00\00\00\00")
+  (data (i32.const 156) "\05\00\00\00\01\00\00\00\00\00\00\00")
+  (func $run (param $size i32) (param $count i32) (result i32)
+    (call $spawn (i32.const 2) (i32.const 16) (local.get $size)
+      (i32.const 64) (i32.const 2) (i32.const 80) (i32.const 1)
+      (i32.const 256) (local.get $count) (i32.const 168)))
+  (func $exercise (param $count i32) (local $pid i32)
+    (if (i32.ne (call $run (i32.const 5) (i32.const 2)) (i32.const -44)) (then (call $exit (i32.const 91))))
+    (if (call $run (i32.const 10) (local.get $count)) (then (call $exit (i32.const 92))))
+    (local.set $pid (i32.load (i32.const 168)))
+    (if (i32.le_s (local.get $pid) (i32.const 0)) (then (call $exit (i32.const 93))))
+    ;; Directed INT must reach the owned worker, never an arbitrary host PID.
+    (if (call $kill (local.get $pid) (i32.const 2)) (then (call $exit (i32.const 101))))
+    (if (i32.ne (call $wait (local.get $pid) (i32.const 0) (i32.const 172)) (local.get $pid))
+      (then (call $exit (i32.const 94))))
+    (if (i32.ne (call $kill (local.get $pid) (i32.const 2)) (i32.const -71))
+      (then (call $exit (i32.const 102))))
+    (if (i32.ne (i32.load (i32.const 172)) (i32.const 5888)) (then (call $exit (i32.const 95))))
+    ;; Closing slot 9 in the child must leave the parent able to read the next byte.
+    (i32.store (i32.const 192) (i32.const 0))
+    (i32.store8 (i32.const 208) (i32.const 0))
+    (if (call $read (i32.const 9) (i32.const 184) (i32.const 1) (i32.const 192))
+      (then (call $exit (i32.const 96))))
+    (if (i32.ne (i32.load (i32.const 192)) (i32.const 1)) (then (call $exit (i32.const 98))))
+    (if (i32.ne (i32.load8_u (i32.const 208)) (i32.const 66)) (then (call $exit (i32.const 97)))))
+  (func (export "_start")
+    (local $p i32)
+    (memory.copy (i32.const 256) (i32.const 96) (i32.const 36))
+    (call $exercise (i32.const 3))
+    ;; Fill the rest of the 4096 file actions with repeated closes of slot 9.
+    ;; Keep a 4097th close for the negative control before appending setup.
+    (local.set $p (i32.const 292))
+    (loop $fill
+      (memory.copy (local.get $p) (i32.const 120) (i32.const 12))
+      (local.set $p (i32.add (local.get $p) (i32.const 12)))
+      (br_if $fill (i32.lt_u (local.get $p) (i32.const 49420))))
+    (if (i32.ne (call $run (i32.const 10) (i32.const 4097)) (i32.const -1))
+      (then (call $exit (i32.const 99))))
+    ;; These three records carry attributes and consume no file action slots.
+    (memory.copy (i32.const 49408) (i32.const 132) (i32.const 36))
+    (call $exercise (i32.const 4099))))
