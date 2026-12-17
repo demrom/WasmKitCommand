@@ -49,6 +49,10 @@ run_explicit() {
     printf 'AB' >"$fixture/input"
     printf 'C' >"$fixture/cwd/marker"
     printf 'X' >"$fixture/replacement/marker"
+    if [[ $1 == permissions ]]; then
+        printf 'W' >"$fixture/cwd/writable"
+        printf 'S' >"$fixture/cwd/sentry"
+    fi
     (
         cd "$fixture"
         TEST_EXPLICIT_WORKER_GRANT=1 "$out/host-build/debug/Runner" "$guest"
@@ -57,3 +61,13 @@ run_explicit() {
 run_explicit explicit "$out/guest.wasm"
 wasm-tools parse "$here/worker-exact-imports.wat" -o "$out/exact-imports.wasm"
 run_explicit explicit-imports "$out/exact-imports.wasm"
+# Run on kernels that support resolving a path beneath a retained descriptor.
+if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
+    wasm-tools parse "$here/process-permissions.wat" -o "$out/permissions.wasm"
+    (umask 022; run_explicit permissions "$out/permissions.wasm")
+    test "$(stat -f %Lp "$out/permissions/moved/marker")" = 600
+    test "$(stat -f %Lp "$out/permissions/cwd/marker")" = 644
+    test "$(stat -f %Lp "$out/permissions/moved/writable")" = 600
+    test "$(stat -f %Lp "$out/permissions/moved/sentry")" = 644
+    test "$(stat -f %Lp "$out/permissions/input")" = 644
+fi

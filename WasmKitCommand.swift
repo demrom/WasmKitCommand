@@ -1245,6 +1245,15 @@ private final class AOTHost {
         case ("process_dup", 2): return try wasi.duplicateProcessDescriptor(args[0], minimum: args[1])
         case ("process_dup2", 2): try wasi.duplicateProcessDescriptor(args[0], to: args[1]); return 0
         case ("process_fd_flags", 2): return try wasi.processDescriptorFlags(args[0], value: CInt(bitPattern: args[1]))
+        case ("process_chmod_at", 4):
+            guard args[2] != 0 else { throw WASIAbi.Errno.ENOENT }
+            guard args[2] < PATH_MAX else { throw WASIAbi.Errno.ENAMETOOLONG }
+            let path = try ProcessInput(memory: memory).string(args[1], args[2])
+            try wasi.setProcessPermissions(directory: args[0], path: path, mode: args[3])
+            return 0
+        case ("process_fchmod", 2):
+            try wasi.setProcessPermissions(at: args[0], mode: args[1])
+            return 0
         case ("process_pipe", 1):
             guard args[0] != 0 else { throw WASIAbi.Errno.EFAULT }
             try memory.withUnsafeMutableBufferPointer(offset: UInt(args[0]), count: 8) { _ in }
@@ -1312,6 +1321,7 @@ private final class JSCWASICommand {
         "process_fork": 2, "process_pipe": 1, "process_wait": 3, "process_kill": 2, "process_tty": 4,
         "process_dup": 2, "process_dup2": 2, "process_fd_flags": 2, "process_identity": 1,
         "process_control": 3, "process_has_cwd": 0, "process_chdir_at": 3,
+        "process_chmod_at": 4, "process_fchmod": 2,
         "process_spawn": 10, "process_exec_at": 7,
     ]
 
@@ -1785,6 +1795,7 @@ private func decodeExactGrant(
 
 private func linkInterpreterDescriptors(to imports: inout Imports, store: Store, host: AOTHost) {
     for (name, arity) in [("process_dup", 2), ("process_dup2", 2), ("process_fd_flags", 2),
+                          ("process_chmod_at", 4), ("process_fchmod", 2),
                           ("process_pipe", 1), ("process_identity", 1), ("process_spawn", 10), ("process_wait", 3), ("process_kill", 2)] {
         imports.define(module: "ashell_v1", name: name,
             Function(store: store, parameters: .init(repeating: .i32, count: arity), results: [.i32]) { caller, args in
@@ -2036,7 +2047,8 @@ private func runWasmKit(
             let tty = TTYBridge()
             defer { tty.restore() }
             let needsExact = parentImage != nil || module.imports.contains {
-                $0.module == "ashell_v1" && ($0.name == "process_exec_at" || $0.name == "process_spawn")
+                $0.module == "ashell_v1" && ($0.name == "process_exec_at" || $0.name == "process_spawn" ||
+                    $0.name == "process_chmod_at" || $0.name == "process_fchmod")
             }
             let exitCode = try WorkerDescriptors.run(arguments: arguments, environment: environment, exact: exact,
                                                        indexedSceneRoot: needsExact) { wasi, allowTTY in
