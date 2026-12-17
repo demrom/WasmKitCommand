@@ -1,0 +1,20 @@
+(module
+  (import "wasi_snapshot_preview1" "environ_sizes_get" (func $sizes (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "environ_get" (func $get (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (func (export "_start") (local $end i32) (local $index i32) (local $entry i32)
+    (if (call $sizes (i32.const 0) (i32.const 4)) (then unreachable))
+    (local.set $end (i32.load (i32.const 0)))
+    (if (i32.gt_u (local.get $end) (i32.const 256)) (then unreachable))
+    (if (i32.gt_u (i32.load (i32.const 4)) (i32.const 63488)) (then unreachable))
+    (if (call $get (i32.const 16) (i32.const 2048)) (then unreachable))
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $index) (local.get $end)))
+      (local.set $entry (i32.load offset=16 (i32.mul (local.get $index) (i32.const 4))))
+      ;; Match K= followed by NUL, regardless of other host environment entries.
+      (if (i32.and (i32.eq (i32.load16_u (local.get $entry)) (i32.const 0x3d4b))
+                   (i32.eqz (i32.load8_u offset=2 (local.get $entry)))) (then return))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      br $next))
+    (call $exit (i32.const 73))))

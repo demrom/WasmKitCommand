@@ -27,6 +27,8 @@ WASMKIT_SOURCE="${WASMKIT_SOURCE:-$root/WasmKit}" swift build --build-system nat
 printf '%s\n' '(module (memory (export "memory") 1) (func (export "_start")))' >"$out/control.wat"
 wasm-tools parse "$out/control.wat" -o "$out/control.wasm"
 "$out/host-build/debug/Runner" "$out/control.wasm"
+wasm-tools parse "$here/process-empty-env.wat" -o "$out/empty-env.wasm"
+env -i K= "$out/host-build/debug/Runner" "$out/empty-env.wasm"
 mkdir "$out/grant" "$out/grant/cwd" "$out/grant/replacement"
 printf 'AB' >"$out/grant/input"
 printf 'C' >"$out/grant/cwd/marker"
@@ -49,6 +51,11 @@ run_explicit() {
     printf 'AB' >"$fixture/input"
     printf 'C' >"$fixture/cwd/marker"
     printf 'X' >"$fixture/replacement/marker"
+    if [[ $1 == spawn ]]; then
+        printf ABAB >"$fixture/input"
+        wasm-tools parse "$here/process-spawn-child.wat" -o "$fixture/cwd/child.wasm"
+        chmod 700 "$fixture/cwd/child.wasm"
+    fi
     if [[ $1 == permissions ]]; then
         printf 'W' >"$fixture/cwd/writable"
         printf 'S' >"$fixture/cwd/sentry"
@@ -63,6 +70,36 @@ wasm-tools parse "$here/worker-exact-imports.wat" -o "$out/exact-imports.wasm"
 run_explicit explicit-imports "$out/exact-imports.wasm"
 # Run on kernels that support resolving a path beneath a retained descriptor.
 if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
+    wasm-tools parse "$here/nested-fork.wat" -o "$out/nested.wasm"
+    mkdir -p "$out/nested/cwd"
+    (cd "$out/nested" && "$out/host-build/debug/Runner" "$out/nested.wasm")
+    wasm-tools parse "$here/process-root.wat" -o "$out/root.wasm"
+    mkdir -p "$out/scene/cwd/sub"
+    printf C > "$out/scene/cwd/marker"
+    (cd "$out/scene" && "$out/host-build/debug/Runner" "$out/root.wasm")
+    wasm-tools parse "$here/process-stat.wat" -o "$out/stat.wasm"
+    # The guest applies 027. A stricter native mask must keep its restrictions.
+    check_creation() {
+        local mask=$1 fixture="$out/creation-$1"
+        mkdir -p "$fixture/cwd"
+        (umask "$mask"; cd "$fixture" && "$out/host-build/debug/Runner" "$out/stat.wasm")
+        test "$(stat -f %Lp "$fixture/cwd/dir")" = "$2"
+        test "$(stat -f %Lp "$fixture/cwd/dir/key")" = "$3"
+    }
+    check_creation 022 750 640
+    check_creation 077 700 600
+    mkdir -p "$out/reset/cwd"
+    wasm-tools parse "$here/process-exec-reset.wat" -o "$out/reset.wasm"
+    wasm-tools parse "$here/process-exec-next.wat" -o "$out/reset/cwd/next.wasm"
+    chmod 700 "$out/reset/cwd/next.wasm"
+    run_explicit reset "$out/reset.wasm"
+    mkdir -p "$out/legacy/cwd"
+    wasm-tools parse "$here/process-exec-legacy.wat" -o "$out/legacy.wasm"
+    cp "$out/control.wasm" "$out/legacy/cwd/next.wasm"
+    chmod 700 "$out/legacy/cwd/next.wasm"
+    TEST_LEGACY_WORKER=1 run_explicit legacy "$out/legacy.wasm"
+    wasm-tools parse "$here/process-spawn.wat" -o "$out/spawn.wasm"
+    K=parent run_explicit spawn "$out/spawn.wasm"
     wasm-tools parse "$here/process-permissions.wat" -o "$out/permissions.wasm"
     (umask 022; run_explicit permissions "$out/permissions.wasm")
     test "$(stat -f %Lp "$out/permissions/moved/marker")" = 600
