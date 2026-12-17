@@ -404,16 +404,24 @@ private final class WorkerDescriptors {
     }
 }
 
-private func readHeldProcessFile(_ descriptor: CInt, limit: Int = 64 * 1024 * 1024) throws -> [UInt8] {
+private func heldFileSize(_ descriptor: CInt, limit: Int) throws -> Int {
     var attributes = stat()
     guard fstat(descriptor, &attributes) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     guard attributes.st_mode & S_IFMT == S_IFREG, attributes.st_size > 0 else { throw POSIXError(.ENOEXEC) }
     guard attributes.st_size <= limit else { throw POSIXError(.EFBIG) }
-    var bytes = [UInt8](repeating: 0, count: Int(attributes.st_size))
+    return Int(attributes.st_size)
+}
+
+private func readHeldProcessFile(_ descriptor: CInt, limit: Int = 64 * 1024 * 1024) throws -> [UInt8] {
+    try readHeldBytes(descriptor, range: 0..<heldFileSize(descriptor, limit: limit))
+}
+
+private func readHeldBytes(_ descriptor: CInt, range: Range<Int>) throws -> [UInt8] {
+    var bytes = [UInt8](repeating: 0, count: range.count)
     try bytes.withUnsafeMutableBytes { buffer in
         var offset = 0
         while offset < buffer.count {
-            let count = pread(descriptor, buffer.baseAddress!.advanced(by: offset), buffer.count - offset, off_t(offset))
+            let count = pread(descriptor, buffer.baseAddress!.advanced(by: offset), buffer.count - offset, off_t(range.lowerBound + offset))
             if count < 0 && errno == EINTR { continue }
             guard count >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             guard count > 0 else { throw POSIXError(.ENOEXEC) }
@@ -442,19 +450,30 @@ private final class IndexedWasmKitFork {
         digest = Array(SHA256.hash(data: bytes))
         if let aotDigest, !digest.elementsEqual(aotDigest) { throw POSIXError(.ENOEXEC) }
         module = try parseWasm(bytes: bytes)
-        let envelope = try readHeldProcessFile(continuation, limit: 16 + ForkStoreSnapshot.maximumWireSize)
+        let size = try heldFileSize(continuation, limit: 16 + ForkStoreSnapshot.maximumWireSize)
+        guard size >= 24 else { throw POSIXError(.ENOEXEC) }
+        let envelope = try readHeldBytes(continuation, range: 0..<24)
         let magic = javaScript ? "ASJ1" : (aotDigest == nil ? "ASW1" : "ASA1")
-        guard envelope.count >= 16, envelope.prefix(4).elementsEqual(magic.utf8) else { throw POSIXError(.ENOEXEC) }
+        guard envelope.prefix(4).elementsEqual(magic.utf8) else { throw POSIXError(.ENOEXEC) }
         func frame(_ offset: Int) -> UInt32 {
             envelope.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
         }
         data = frame(4)
         length = frame(8)
         stack = frame(12)
-        let payload = try InterpreterLibraries.split(envelope.dropFirst(16))
-        guard payload.records.isEmpty || magic == "ASW1" else { throw POSIXError(.ENOEXEC) }
-        libraryRecords = payload.records
-        snapshot = try ForkStoreSnapshot.decode(payload.snapshot, imageSHA256: InterpreterLibraries.identity(digest, payload.records))
+        let records = try InterpreterLibraries.recordRange(envelope.dropFirst(16), size: size)
+        guard records.isEmpty || magic == "ASW1" else { throw POSIXError(.ENOEXEC) }
+        libraryRecords = try readHeldBytes(continuation, range: records)
+        let identity = InterpreterLibraries.identity(digest, libraryRecords)
+        let start = records.upperBound
+        if magic == "ASW1" {
+            // Freeze the borrowed continuation before admission. Copying an entire
+            // Perl image and its heap into arrays exceeds the device worker limit.
+            snapshot = try ForkStoreSnapshot.decodeFile(continuation, offset: start, count: size - start,
+                imageSHA256: identity, temporaryDirectory: NSTemporaryDirectory())
+        } else {
+            snapshot = try ForkStoreSnapshot.decode(readHeldBytes(continuation, range: start..<size), imageSHA256: identity)
+        }
         try snapshot.validateAsyncifyRewind(data: data, length: length, stackPointer: stack)
     }
 
@@ -485,12 +504,12 @@ private final class InterpreterLibraries {
     private(set) var records: [UInt8] = []
     private static let limit = 4 * 1024 * 1024
 
-    static func split(_ payload: ArraySlice<UInt8>) throws -> (records: [UInt8], snapshot: [UInt8]) {
-        guard payload.starts(with: marker) else { return ([], Array(payload)) }
-        guard payload.count >= 8 else { throw POSIXError(.ENOEXEC) }
-        let count = payload.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self))) }
-        guard count > 0, count <= limit, count < payload.count - 8 else { throw POSIXError(.ENOEXEC) }
-        return (Array(payload.dropFirst(8).prefix(count)), Array(payload.dropFirst(8 + count)))
+    static func recordRange(_ header: ArraySlice<UInt8>, size: Int) throws -> Range<Int> {
+        guard header.starts(with: marker) else { return 16..<16 }
+        guard header.count == 8 else { throw POSIXError(.ENOEXEC) }
+        let count = header.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self))) }
+        guard count > 0, count <= limit, count < size - 24 else { throw POSIXError(.ENOEXEC) }
+        return 24..<(24 + count)
     }
 
     static func identity(_ digest: [UInt8], _ records: [UInt8]) -> [UInt8] {
