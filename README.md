@@ -63,6 +63,14 @@ xcrun --sdk iphonesimulator clang -target arm64-apple-ios26.5-simulator \
     -Wl,-rpath,"$FRAMEWORKS" -Wl,-export_dynamic tests/aot-host-simulator.m -o "$OUT/aot-host-simulator"
 xcrun simctl spawn "$SIMULATOR" "$OUT/aot-host-simulator"
 xcrun simctl spawn "$SIMULATOR" "$OUT/aot-host-simulator" wait-any
+xcrun simctl spawn "$SIMULATOR" "$OUT/aot-host-simulator" wait-error
+xcrun simctl spawn "$SIMULATOR" "$OUT/aot-host-simulator" wait-peek
+# Older hosts can report stops without exporting a receipt poll hook.
+xcrun --sdk iphonesimulator clang -target arm64-apple-ios26.5-simulator \
+    -Iaot -F"$FRAMEWORKS" -framework WasmKitCommand -framework ios_system \
+    -Wl,-rpath,"$FRAMEWORKS" -Wl,-export_dynamic -Wl,-unexported_symbol,_ashell_worker_poll_indexed_fork \
+    tests/aot-host-simulator.m -o "$OUT/no-poll"
+xcrun simctl spawn "$SIMULATOR" "$OUT/no-poll" wait-stop
 xcrun simctl spawn "$SIMULATOR" "$OUT/aot-host-simulator" large-memory
 ```
 

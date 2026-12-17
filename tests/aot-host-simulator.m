@@ -2,6 +2,7 @@
 #include "ashell-aot-host.h"
 #include <ios_system/ios_system.h>
 #include <errno.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,10 +14,19 @@ static uint32_t call(void *host, uint32_t memory[16], const char *module,
     return ashell_aot_host_call(host, memory, 64, module, name, args, count);
 }
 
+static int stopped, reaped, eventsUnsupported, reapError;
+
 // Stub the app's process-domain boundary, not the host ABI under test.
 __attribute__((used, visibility("default")))
 int ashell_worker_process_control(int operation, int target, int value) {
-    (void)operation; (void)target; (void)value;
+    if (operation == 15 && eventsUnsupported) return -ENOTSUP;
+    if (operation == 15 && target == 42) {
+        if (stopped && (value & 4)) {
+            if (!(value & 2)) stopped = 0;
+            return (SIGSTOP << 8) | 0x7f;
+        }
+        return 0;
+    }
     return -ESRCH;
 }
 
@@ -35,9 +45,20 @@ int ashell_worker_submit_indexed_fork(const char *const *argv, const char *cwd, 
 }
 
 __attribute__((used, visibility("default")))
+int ashell_worker_poll_indexed_fork(void *handle, int *status) {
+    if (handle != &tokens[1] || reaped) return -ESRCH;
+    if (stopped) return 0;
+    *status = 37;
+    return 1;
+}
+
+__attribute__((used, visibility("default")))
 int ashell_worker_reap_indexed_fork(void *handle, int *status) {
-    if (handle == &tokens[0]) return -ESRCH;
+    if (handle == &tokens[0]) return reapError ? -EIO : -ESRCH;
     if (handle != &tokens[1]) return -EINVAL;
+    if (reaped) return -ECHILD;
+    if (stopped) return 0;
+    reaped = 1;
     *status = 37 << 8;
     return 1;
 }
@@ -98,9 +119,45 @@ static int check_wait_any(void *host, void *context) {
     const uint64_t args[] = {UINT32_MAX, 0, 4};
     if (ashell_aot_host_submit(host, image, sizeof(image), checkpoint, sizeof(checkpoint)) != 41 ||
         ashell_aot_host_submit(host, image, sizeof(image), checkpoint, sizeof(checkpoint)) != 42) return 13;
+    if (reapError && call(host, memory, "ashell_v1", "process_wait", args, 3) != (uint32_t)-29) return 27;
     uint32_t pid = call(host, memory, "ashell_v1", "process_wait", args, 3);
     if (pid != 42 || memory[1] != (37 << 8) || released != 2) return 14;
     if (call(host, memory, "ashell_v1", "process_wait", args, 3) != (uint32_t)-12) return 15;
+    return 0;
+}
+
+static int check_wait_stop(void *host, void *context) {
+    (void)context;
+    const uint8_t image[8] = {0}, checkpoint[16] = {0};
+    uint32_t memory[16] = {0};
+    const uint64_t peek[] = {42, 2, 0}, consume[] = {42, 4, 4};
+    if (ashell_aot_host_submit(host, image, sizeof(image), checkpoint, sizeof(checkpoint)) != 41 ||
+        ashell_aot_host_submit(host, image, sizeof(image), checkpoint, sizeof(checkpoint)) != 42) return 18;
+    stopped = 1;
+    if (call(host, memory, "ashell_v1", "process_wait", peek, 3) != 42) return 19;
+    if (call(host, memory, "ashell_v1", "process_wait", consume, 3) != 42 ||
+        memory[1] != ((SIGSTOP << 8) | 0x7f)) return 20;
+    return 0;
+}
+
+static int check_wait_peek(void *host, void *context) {
+    int result = check_wait_stop(host, context);
+    if (result) return result;
+    uint32_t memory[16] = {0};
+    const uint64_t peek[] = {42, 2, 0}, consume[] = {42, 4, 4};
+    // A worker without job control can still report an exit.
+    eventsUnsupported = 1;
+    // A readiness check must leave the exit available in the broker.
+    if (call(host, memory, "ashell_v1", "process_wait", peek, 3) != 42) return 21;
+    int status = 0;
+    if (ashell_worker_poll_indexed_fork(&tokens[1], &status) != 1 || status != 37) return 22;
+    if (call(host, memory, "ashell_v1", "process_wait", consume, 3) != 42 ||
+        memory[1] != (37 << 8)) return 23;
+    if (call(host, memory, "ashell_v1", "process_wait", peek, 3) != (uint32_t)-12) return 24;
+    const uint64_t stale[] = {41, 2, 0};
+    if (call(host, memory, "ashell_v1", "process_wait", stale, 3) != (uint32_t)-12) return 26;
+    const uint64_t any[] = {UINT32_MAX, 3, 0};
+    if (call(host, memory, "ashell_v1", "process_wait", any, 3) != (uint32_t)-12) return 25;
     return 0;
 }
 
@@ -125,7 +182,12 @@ int main(int argc, char **check_argv) {
     thread_stdin = stdin;
     thread_stdout = stdout;
     thread_stderr = stderr;
-    if (argc == 2 && !strcmp(check_argv[1], "wait-any"))
+    if (argc == 2 && !strcmp(check_argv[1], "wait-stop"))
+        return ashell_aot_host_run(2, argv, env, NULL, NULL, NULL, 0, -1, NULL, check_wait_stop);
+    if (argc == 2 && !strcmp(check_argv[1], "wait-peek"))
+        return ashell_aot_host_run(2, argv, env, NULL, NULL, NULL, 0, -1, NULL, check_wait_peek);
+    reapError = argc == 2 && !strcmp(check_argv[1], "wait-error");
+    if (reapError || (argc == 2 && !strcmp(check_argv[1], "wait-any")))
         return ashell_aot_host_run(2, argv, env, NULL, NULL, NULL, 0, -1, NULL, check_wait_any);
     if (argc == 2 && !strcmp(check_argv[1], "large-memory"))
         return ashell_aot_host_run(2, argv, env, NULL, NULL, NULL, 0, -1, NULL, check_large_memory);
