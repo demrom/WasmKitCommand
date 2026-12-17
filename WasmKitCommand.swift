@@ -1136,7 +1136,7 @@ private final class AOTHost {
                     return try submitIndexed(inherited, cwd: cwd, arguments: ["wasmkit"] + argv, environment: env,
                                              image: image, checkpoint: nil, setup: setup)
                 }
-            } catch let error as WASIAbi.Errno where tagsActionErrors || error == .ENOENT {
+            } catch let error as WASIAbi.Errno where tagsActionErrors {
                 // Lookup succeeded. The SDK must not search again or fall back
                 // to the stock shell after actions or admission failed.
                 return -spawnActionErrnoBase - CInt(error.rawValue)
@@ -1340,7 +1340,8 @@ private final class AOTHost {
               let reap = dlsym(global, "ashell_wasi_reap_stock"),
               let release = dlsym(global, "ashell_wasi_release_stock"),
               let signal = dlsym(global, "ashell_wasi_signal_stock") else { throw WASIAbi.Errno.ENOTSUP }
-        if actions.contains(where: { $0.0 == spawnOpenAction }) {
+        let hasOpenAction = actions.contains { $0.0 == spawnOpenAction }
+        if hasOpenAction {
             typealias Check = @convention(c) (UnsafePointer<CChar>) -> CInt
             guard let check = dlsym(global, "ashell_wasi_check_stock_command") else { throw WASIAbi.Errno.ENOTSUP }
             let error = path.withCString { unsafeBitCast(check, to: Check.self)($0) }
@@ -1350,31 +1351,37 @@ private final class AOTHost {
             UnsafePointer<UnsafePointer<CChar>?>, UnsafePointer<CInt>, UnsafeMutablePointer<UnsafeMutableRawPointer?>,
             UnsafeMutablePointer<CInt>) -> CInt
         return try WorkerDescriptors.withoutCancellation {
-            try withFileActions(actions, input: input, native: true) { slots, cwd in
-                guard let cwd else { throw WASIAbi.Errno.ENOTSUP }
-                let streams = try (UInt32(0)...2).map { slot -> CInt in
-                    guard let entry = slots[slot], !entry.closeOnExec else { throw WASIAbi.Errno.EBADF }
-                    return try nativeStream(entry, slot: slot)
-                }
-                var receipt: UnsafeMutableRawPointer?
-                var pid: CInt = 0
-                let result = try withAOTCStringVector(argv) { argv in
-                    try withAOTCStringVector(env) { env in
-                        path.withCString { path in
-                            streams.withUnsafeBufferPointer { fds in
-                                unsafeBitCast(submit, to: Submit.self)(path, cwd, argv, env, fds.baseAddress!, &receipt, &pid)
+            do {
+                return try withFileActions(actions, input: input, native: true) { slots, cwd in
+                    guard let cwd else { throw WASIAbi.Errno.ENOTSUP }
+                    let streams = try (UInt32(0)...2).map { slot -> CInt in
+                        guard let entry = slots[slot], !entry.closeOnExec else { throw WASIAbi.Errno.EBADF }
+                        return try nativeStream(entry, slot: slot)
+                    }
+                    var receipt: UnsafeMutableRawPointer?
+                    var pid: CInt = 0
+                    let result = try withAOTCStringVector(argv) { argv in
+                        try withAOTCStringVector(env) { env in
+                            path.withCString { path in
+                                streams.withUnsafeBufferPointer { fds in
+                                    unsafeBitCast(submit, to: Submit.self)(path, cwd, argv, env, fds.baseAddress!, &receipt, &pid)
+                                }
                             }
                         }
                     }
+                    guard result == 0, let receipt else { throw result == 0 ? WASIAbi.Errno.EIO : aotErrno(result) }
+                    let child = AOTWorkerChild(handle: receipt, reap: unsafeBitCast(reap, to: AOTWorkerChild.Reap.self),
+                        release: unsafeBitCast(release, to: AOTWorkerChild.Release.self),
+                        signal: unsafeBitCast(signal, to: AOTWorkerChild.Signal.self))
+                    guard pid > 0, children[pid] == nil else { throw WASIAbi.Errno.EIO }
+                    children[pid] = child
+                    try write([UInt32(bitPattern: pid)], at: output, in: memory)
+                    return 0
                 }
-                guard result == 0, let receipt else { throw result == 0 ? WASIAbi.Errno.EIO : aotErrno(result) }
-                let child = AOTWorkerChild(handle: receipt, reap: unsafeBitCast(reap, to: AOTWorkerChild.Reap.self),
-                    release: unsafeBitCast(release, to: AOTWorkerChild.Release.self),
-                    signal: unsafeBitCast(signal, to: AOTWorkerChild.Signal.self))
-                guard pid > 0, children[pid] == nil else { throw WASIAbi.Errno.EIO }
-                children[pid] = child
-                try write([UInt32(bitPattern: pid)], at: output, in: memory)
-                return 0
+            } catch WASIAbi.Errno.ENOENT where hasOpenAction {
+                // Registration succeeded. A missing redirect or admission
+                // dependency must take precedence over a PATH lookup error.
+                return -spawnActionErrnoBase - CInt(WASIAbi.Errno.ENOENT.rawValue)
             }
         }
     }
