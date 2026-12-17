@@ -957,6 +957,7 @@ private func withHeldAOTBytes<T>(_ bytes: UnsafeRawBufferPointer, _ body: (CInt)
 private let maximumFileActions = 4096
 private let spawnOpenAction: UInt32 = 6
 private let spawnActionErrnoBase: CInt = 0x10000
+private let spawnTagErrors: UInt32 = 0x8000_0000
 
 private struct ProcessInput<M: GuestMemory> {
     let memory: M
@@ -1115,7 +1116,8 @@ private final class AOTHost {
         guard env.allSatisfy({ !$0.hasPrefix("=") && $0.contains("=") }) else { throw WASIAbi.Errno.EINVAL }
         // The SDK may append group and signal state after a full list of file actions.
         // Only a valid three-record trailer is exempt from the file action limit.
-        var actions = try input.actions(args[7], args[8], limit: maximumFileActions + 3)
+        let tagsActionErrors = args[8] & spawnTagErrors != 0
+        var actions = try input.actions(args[7], args[8] & ~spawnTagErrors, limit: maximumFileActions + 3)
         var setup: [UInt32]?
         if let index = actions.firstIndex(where: { $0.0 == 3 }) {
             guard actions.count - index == 3, actions[index + 1].0 == 4, actions[index + 2].0 == 5 else {
@@ -1127,7 +1129,6 @@ private final class AOTHost {
             actions.removeLast(3)
         }
         guard actions.count <= maximumFileActions else { throw WASIAbi.Errno.E2BIG }
-        let tagsActionErrors = actions.contains { $0.0 == spawnOpenAction }
         let pid = try wasi.withProcessExecutable(directory: args[0], path: path) { image in
             do {
                 return try withFileActions(actions, input: input) { slots, cwd in
@@ -1334,14 +1335,14 @@ private final class AOTHost {
         // argv[0] may be an alias. Only the requested path selects the registered command.
         guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
         guard flags & 1 != 0 || path.contains("/") else { throw WASIAbi.Errno.ENOTSUP }
-        let actions = try input.actions(args[6], args[7])
+        let tagsActionErrors = args[7] & spawnTagErrors != 0
+        let actions = try input.actions(args[6], args[7] & ~spawnTagErrors)
         let global = UnsafeMutableRawPointer(bitPattern: -2)
         guard let submit = dlsym(global, "ashell_wasi_spawn_stock"),
               let reap = dlsym(global, "ashell_wasi_reap_stock"),
               let release = dlsym(global, "ashell_wasi_release_stock"),
               let signal = dlsym(global, "ashell_wasi_signal_stock") else { throw WASIAbi.Errno.ENOTSUP }
-        let hasOpenAction = actions.contains { $0.0 == spawnOpenAction }
-        if hasOpenAction {
+        if tagsActionErrors || actions.contains(where: { $0.0 == spawnOpenAction }) {
             typealias Check = @convention(c) (UnsafePointer<CChar>) -> CInt
             guard let check = dlsym(global, "ashell_wasi_check_stock_command") else { throw WASIAbi.Errno.ENOTSUP }
             let error = path.withCString { unsafeBitCast(check, to: Check.self)($0) }
@@ -1378,7 +1379,7 @@ private final class AOTHost {
                     try write([UInt32(bitPattern: pid)], at: output, in: memory)
                     return 0
                 }
-            } catch WASIAbi.Errno.ENOENT where hasOpenAction {
+            } catch WASIAbi.Errno.ENOENT where tagsActionErrors {
                 // Registration succeeded. A missing redirect or admission
                 // dependency must take precedence over a PATH lookup error.
                 return -spawnActionErrnoBase - CInt(WASIAbi.Errno.ENOENT.rawValue)
