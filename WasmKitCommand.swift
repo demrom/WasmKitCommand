@@ -426,6 +426,7 @@ private func readHeldProcessFile(_ descriptor: CInt, limit: Int = 64 * 1024 * 10
 // Keep the decoded state rather than the borrowed descriptors. Changing the
 // backing files after admission must not change what the worker resumes.
 private final class IndexedWasmKitFork {
+    private let libraryRecords: [UInt8]
     let javaScriptImage: [UInt8]?
     let module: Module
     let digest: [UInt8]
@@ -450,12 +451,18 @@ private final class IndexedWasmKitFork {
         data = frame(4)
         length = frame(8)
         stack = frame(12)
-        snapshot = try ForkStoreSnapshot.decode(Array(envelope.dropFirst(16)), imageSHA256: digest)
+        let payload = try InterpreterLibraries.split(envelope.dropFirst(16))
+        guard payload.records.isEmpty || magic == "ASW1" else { throw POSIXError(.ENOEXEC) }
+        libraryRecords = payload.records
+        snapshot = try ForkStoreSnapshot.decode(payload.snapshot, imageSHA256: InterpreterLibraries.identity(digest, payload.records))
         try snapshot.validateAsyncifyRewind(data: data, length: length, stackPointer: stack)
     }
 
-    func restore(store: Store, imports: Imports) throws -> Instance {
-        let instance = try module.restoreIndexedForkStore(snapshot, imageSHA256: digest, store: store, imports: imports)
+    func restore(store: Store, imports: Imports, libraries: InterpreterLibraries) throws -> Instance {
+        let instance = try module.restoreIndexedForkStore(snapshot,
+            imageSHA256: InterpreterLibraries.identity(digest, libraryRecords), store: store, imports: imports) {
+                try libraries.restore(self.libraryRecords, in: $0)
+            }
         for (name, parameters, results): (String, [ValueType], [ValueType]) in [
             ("_start", [], []), ("asyncify_get_state", [], [.i32]), ("asyncify_start_rewind", [.i32], []),
             ("asyncify_stop_rewind", [], []),
@@ -469,6 +476,98 @@ private final class IndexedWasmKitFork {
     }
 }
 
+// Side modules have the same guest privileges as the executable. The guest
+// opens its own files. No host paths or native libraries cross this boundary.
+private final class InterpreterLibraries {
+    private static let marker = Array("DLK1".utf8)
+    private(set) var links: [DynamicLibrary.Link] = []
+    private(set) var linking = false
+    private(set) var records: [UInt8] = []
+    private static let limit = 4 * 1024 * 1024
+
+    static func split(_ payload: ArraySlice<UInt8>) throws -> (records: [UInt8], snapshot: [UInt8]) {
+        guard payload.starts(with: marker) else { return ([], Array(payload)) }
+        guard payload.count >= 8 else { throw POSIXError(.ENOEXEC) }
+        let count = payload.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self))) }
+        guard count > 0, count <= limit, count < payload.count - 8 else { throw POSIXError(.ENOEXEC) }
+        return (Array(payload.dropFirst(8).prefix(count)), Array(payload.dropFirst(8 + count)))
+    }
+
+    static func identity(_ digest: [UInt8], _ records: [UInt8]) -> [UInt8] {
+        guard !records.isEmpty else { return digest }
+        var hash = SHA256()
+        hash.update(data: digest)
+        hash.update(data: records)
+        return Array(hash.finalize())
+    }
+
+    func append(to bytes: inout [UInt8]) {
+        guard !records.isEmpty else { return }
+        bytes += Self.marker
+        withUnsafeBytes(of: UInt32(records.count).littleEndian) { bytes.append(contentsOf: $0) }
+        bytes += records
+    }
+
+    func restore(_ bytes: [UInt8], in main: Instance) throws -> [DynamicLibrary.Link] {
+        var rest = bytes[...]
+        while !rest.isEmpty {
+            guard links.count < 64, rest.count >= 12 else { throw POSIXError(.ENOEXEC) }
+            func word(_ offset: Int) -> UInt32 {
+                rest.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
+            }
+            let size = Int(word(0)), base = word(4), slot = word(8)
+            guard size > 0, size <= rest.count - 12 else { throw POSIXError(.ENOEXEC) }
+            let module = try parseWasm(bytes: Array(rest.dropFirst(12).prefix(size)))
+            let library = try DynamicLibrary(module: module)
+            links.append(try library.link(to: main, memoryBase: base, tableBase: slot))
+            rest = rest.dropFirst(12 + size)
+        }
+        records = bytes
+        return links
+    }
+
+    func define(in imports: inout Imports, store: Store) {
+        imports.define(module: "ashell_v1", name: "library_open",
+            Function(store: store, parameters: [.i32, .i32], results: [.i32]) { [weak self] caller, args in
+                guard let self, let main = caller.instance, let memory = main.exports[memory: "memory"],
+                    let allocate = main.exports[function: "malloc"], !self.linking, self.links.count < 64,
+                    args[1].i32 > 0, self.records.count + Int(args[1].i32) + 12 <= Self.limit
+                else { return [.i32(0)] }
+                self.linking = true
+                defer { self.linking = false }
+                let bytes = try memory.withUnsafeBufferPointer(offset: UInt(args[0].i32), count: Int(args[1].i32)) { Array($0) }
+                let library = try DynamicLibrary(module: parseWasm(bytes: bytes))
+                let size = UInt64(library.memorySize) + UInt64(library.memoryAlignment) - 1
+                guard size <= Self.limit, let result = try allocate.invoke([.i32(UInt32(max(1, size)))]).first,
+                    case .i32(let raw) = result, raw > 0 else { return [.i32(0)] }
+                let mask = library.memoryAlignment - 1
+                let base = (raw &+ mask) & ~mask
+                guard base >= raw else { throw POSIXError(.EOVERFLOW) }
+                let link = try library.link(to: main, memoryBase: base)
+                for name in ["__wasm_apply_data_relocs", "__wasm_call_ctors"] {
+                    _ = try link.instance.exports[function: name]?.invoke()
+                }
+                for value in [UInt32(bytes.count), base, link.tableBase] {
+                    withUnsafeBytes(of: value.littleEndian) { self.records.append(contentsOf: $0) }
+                }
+                self.records += bytes
+                self.links.append(link)
+                return [.i32(UInt32(self.links.count))]
+            })
+        imports.define(module: "ashell_v1", name: "library_symbol",
+            Function(store: store, parameters: [.i32, .i32, .i32], results: [.i32]) { [weak self] caller, args in
+                let index = Int(args[0].i32) - 1
+                guard let self, self.links.indices.contains(index), let memory = caller.instance?.exports[memory: "memory"],
+                    args[2].i32 <= 4096 else { return [.i32(0)] }
+                let name = try memory.withUnsafeBufferPointer(offset: UInt(args[1].i32), count: Int(args[2].i32)) {
+                    String(bytes: $0, encoding: .utf8)
+                }
+                guard let name else { return [.i32(0)] }
+                return [.i32((try? self.links[index].bind(name)) ?? 0)]
+            })
+    }
+}
+
 private final class InterpreterParentFork {
     private struct Frame {
         let data: UInt32
@@ -479,10 +578,12 @@ private final class InterpreterParentFork {
     private let image: [UInt8]
     private let digest: [UInt8]
     private let host: AOTHost
+    private let libraries: InterpreterLibraries
     private var pending: Frame?
     private var result: CInt?
 
-    init(image: [UInt8], host: AOTHost) {
+    init(image: [UInt8], host: AOTHost, libraries: InterpreterLibraries) {
+        self.libraries = libraries
         self.image = image
         digest = Array(SHA256.hash(data: Data(image)))
         self.host = host
@@ -490,13 +591,15 @@ private final class InterpreterParentFork {
 
     func link(to imports: inout Imports, store: Store) {
         imports.define(module: "ashell_v1", name: "process_fork",
-            Function(store: store, parameters: [.i32, .i32], results: [.i32]) { caller, args in
+            Function(store: store, parameters: [.i32, .i32], results: [.i32]) { [weak self] caller, args in
+                guard let self else { throw POSIXError(.ENOEXEC) }
                 let result = try self.capture(caller, data: args[0].i32, length: args[1].i32)
                 return [.i32(UInt32(bitPattern: result))]
             })
     }
 
     private func capture(_ caller: borrowing Caller, data: UInt32, length: UInt32) throws -> CInt {
+        guard !libraries.linking else { return -58 }
         guard let exports = caller.instance?.exports,
               let memory = exports[memory: "memory"], exports[memory: "__ashell_fork_v1_memory"] != nil,
               let state = exports[function: "asyncify_get_state"],
@@ -539,14 +642,17 @@ private final class InterpreterParentFork {
                   let stack = exports[global: "__stack_pointer"] else { throw POSIXError(.ENOEXEC) }
             try stop.invoke()
             do {
-                let snapshot = try instance.captureIndexedForkStore(imageSHA256: digest)
+                let snapshot = try instance.captureIndexedForkStore(
+                    imageSHA256: InterpreterLibraries.identity(digest, libraries.records), libraries: libraries.links)
                 try snapshot.validateAsyncifyRewind(data: frame.data, length: frame.length, stackPointer: frame.stack)
                 var bytes = Array("ASW1".utf8)
                 for word in [frame.data, frame.length, frame.stack] {
                     var little = word.littleEndian
                     withUnsafeBytes(of: &little) { bytes.append(contentsOf: $0) }
                 }
+                libraries.append(to: &bytes)
                 bytes += snapshot.encode()
+                guard bytes.count <= 16 + ForkStoreSnapshot.maximumWireSize else { throw POSIXError(.E2BIG) }
                 result = try image.withUnsafeBytes { image in
                     try bytes.withUnsafeBytes { snapshot in try host.submit(image: image, checkpoint: snapshot) }
                 }
@@ -565,134 +671,32 @@ private final class InterpreterParentFork {
 }
 
 private final class ProcessBridge {
-    private struct Capture {
-        let data: UInt32
-        let length: UInt32
-        let stack: UInt32
-    }
+    private let fork: IndexedWasmKitFork
+    private var delivered = false
 
-    private let image: [UInt8]?
-    private let digest: [UInt8]
-    private let arguments: [String]
-    private let environment: [String]
-    private let children = IndexedWorkerChildren()
-    private var running = false
-    private var capture: Capture?
-    private var rewindResult: (Capture, CInt)?
-
-    init(image: [UInt8]? = nil, arguments: [String] = [], environment: [String] = []) {
-        self.image = image
-        self.digest = image.map { Array(SHA256.hash(data: $0)) } ?? []
-        self.arguments = arguments
-        self.environment = environment
+    init(fork: IndexedWasmKitFork) {
+        self.fork = fork
     }
 
     func link(to imports: inout Imports, store: Store) {
         imports.define(module: "ashell_v1", name: "process_fork",
             Function(store: store, parameters: [.i32, .i32], results: [.i32]) { caller, args in
-                guard self.running, let instance = caller.instance else { return [.i32(UInt32(bitPattern: -58))] }
-                return [.i32(UInt32(bitPattern: try self.fork(instance, data: args[0].i32, length: args[1].i32)))]
+                guard !self.delivered, args == [.i32(self.fork.data), .i32(self.fork.length)],
+                      let exports = caller.instance?.exports,
+                      let state = exports[function: "asyncify_get_state"], try state.invoke() == [.i32(2)],
+                      let stop = exports[function: "asyncify_stop_rewind"] else { throw POSIXError(.ENOEXEC) }
+                try stop.invoke()
+                self.delivered = true
+                return [.i32(0)]
             })
-        imports.define(module: "ashell_v1", name: "process_wait",
-            Function(store: store, parameters: [.i32, .i32, .i32], results: [.i32]) { caller, args in
-                guard self.running else { return [.i32(UInt32(bitPattern: -58))] }
-                let result: CInt
-                do {
-                    result = try self.wait(CInt(bitPattern: args[0].i32), flags: args[1].i32,
-                                           output: args[2].i32, memory: caller.instance?.exports[memory: "memory"])
-                } catch let error as WASIAbi.Errno {
-                    result = -CInt(error.rawValue)
-                } catch {
-                    result = -CInt(WASIAbi.Errno.EFAULT.rawValue)
-                }
-                return [.i32(UInt32(bitPattern: result))]
-            })
-    }
-
-    private func wait(_ selector: CInt, flags: UInt32, output: UInt32, memory: Memory?) throws -> CInt {
-        let noHang: UInt32 = 1, peek: UInt32 = 2, stopped: UInt32 = 4, continued: UInt32 = 8
-        guard flags & ~(noHang | peek | stopped | continued) == 0 else { throw WASIAbi.Errno.EINVAL }
-        guard selector > 0 || selector == -1 else { throw WASIAbi.Errno.ENOTSUP }
-        let readiness = flags & peek != 0
-        if !readiness {
-            guard let memory, output != 0 else { throw WASIAbi.Errno.EFAULT }
-            // Validate before querying a consuming broker operation.
-            try memory.withUnsafeMutableBufferPointer(offset: UInt(output), count: 4) { _ in }
-        }
-        let requestedEvents = flags & (stopped | continued)
-        let events = readiness ? requestedEvents | stopped | peek : requestedEvents
-        typealias Control = @convention(c) (CInt, CInt, CInt) -> CInt
-        typealias Poll = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<CInt>) -> CInt
-        let scope = UnsafeMutableRawPointer(bitPattern: -2)
-        let control = dlsym(scope, "ashell_worker_process_control").map { unsafeBitCast($0, to: Control.self) }
-        let poll = dlsym(scope, "ashell_worker_poll_indexed_fork").map { unsafeBitCast($0, to: Poll.self) }
-        while true {
-            let ids = selector == -1 ? children.receipts.keys.sorted() : [selector]
-            var pending = false
-            for pid in ids {
-                guard let child = children.receipts[pid] else { continue }
-                var status: CInt = 0
-                if events != 0 {
-                    guard let control else { throw WASIAbi.Errno.ENOTSUP }
-                    let event = WorkerDescriptors.withoutCancellation { control(15, pid, CInt(events)) }
-                    if event > 0 {
-                        // The guest's waitpid layer maps the raw Darwin stop/continue codes.
-                        if !readiness { try writeStatus(event, to: output, in: memory) }
-                        return pid
-                    }
-                    if event < 0 && event != -ESRCH && event != -ECHILD { throw aotErrno(-event) }
-                }
-                let result: CInt
-                if readiness {
-                    guard let poll else { throw WASIAbi.Errno.ENOTSUP }
-                    result = WorkerDescriptors.withoutCancellation { poll(child.handle, &status) }
-                } else {
-                    result = WorkerDescriptors.withoutCancellation { child.reap(child.handle, &status) }
-                }
-                if result == 0 { pending = true; continue }
-                if result == 1 {
-                    if !readiness {
-                        try writeStatus(status, to: output, in: memory)
-                        children.receipts.removeValue(forKey: pid)
-                    }
-                    return pid
-                }
-                if result == -ESRCH || result == -ECHILD {
-                    if !readiness { children.receipts.removeValue(forKey: pid) }
-                    continue
-                }
-                throw result < 0 ? aotErrno(-result) : WASIAbi.Errno.EIO
-            }
-            guard pending else { throw WASIAbi.Errno.ECHILD }
-            if readiness || flags & noHang != 0 { return 0 }
-            usleep(10000)
-        }
     }
 
     func resume(_ instance: Instance, wasi: WASIBridgeToHost) throws -> UInt32 {
         guard let rewind = instance.exports[function: "asyncify_start_rewind"] else { throw POSIXError(.ENOEXEC) }
         try rewind.invoke([.i32(fork.data)])
         let status = try wasi.start(instance)
-        guard rewindResult == nil else { throw POSIXError(.ENOEXEC) }
+        guard delivered else { throw POSIXError(.ENOEXEC) }
         return status
-    }
-
-    private func submit(_ instance: Instance, saved: Capture, wasi: WASIBridgeToHost) throws -> CInt {
-        guard let image else { throw WASIAbi.Errno.ENOTSUP }
-        let snapshot = try instance.captureIndexedForkStore(imageSHA256: digest)
-        try snapshot.validateAsyncifyRewind(data: saved.data, length: saved.length, stackPointer: saved.stack)
-        var checkpoint = Array("ASW1".utf8)
-        for word in [saved.data, saved.length, saved.stack] {
-            var bits = word.littleEndian
-            withUnsafeBytes(of: &bits) { checkpoint.append(contentsOf: $0) }
-        }
-        checkpoint += snapshot.encode()
-        return try image.withUnsafeBytes { bytes in
-            try checkpoint.withUnsafeBytes {
-                try children.submit(wasi: wasi, arguments: arguments, environment: environment,
-                                    image: bytes, checkpoint: $0)
-            }
-        }
     }
 }
 
@@ -949,8 +953,7 @@ private final class AOTHost {
         preview1 = wasi.wasiHostModules(AOTMemory.self)["wasi_snapshot_preview1"]?.functions ?? [:]
     }
 
-    func submit(wasi: WASIBridgeToHost, arguments: [String], environment: [String],
-                image: UnsafeRawBufferPointer, checkpoint: UnsafeRawBufferPointer) throws -> CInt {
+    func submit(image: UnsafeRawBufferPointer, checkpoint: UnsafeRawBufferPointer) throws -> CInt {
         let global = UnsafeMutableRawPointer(bitPattern: -2)
         guard let submit = dlsym(global, "ashell_worker_submit_indexed_fork"),
               let reap = dlsym(global, "ashell_worker_reap_indexed_fork"),
@@ -1001,8 +1004,8 @@ private final class AOTHost {
                                     release: unsafeBitCast(release, to: AOTWorkerChild.Release.self), jobEvent: jobEvent)
                                 // The app publishes a positive, reserved PID only after commit.
                                 // A retained receipt keeps that ID live until it is reaped or released.
-                                guard pid > 0, receipts[pid] == nil else { throw WASIAbi.Errno.EIO }
-                                receipts[pid] = child
+                                guard pid > 0, children[pid] == nil else { throw WASIAbi.Errno.EIO }
+                                children[pid] = child
                                 return pid
                             }
                         }
@@ -1907,17 +1910,19 @@ private final class InterpreterImages {
                 }
                 throw Ready()
             })
+        let libraries = InterpreterLibraries()
+        libraries.define(in: &imports, store: store)
         if let continuation {
             let rewind = ProcessBridge(fork: continuation)
             rewind.link(to: &imports, store: store)
-            let instance = try continuation.restore(store: store, imports: imports)
-            return Prepared { try rewind.resume(instance, wasi: wasi) }
+            let instance = try continuation.restore(store: store, imports: imports, libraries: libraries)
+            return Prepared { try withExtendedLifetime(libraries) { try rewind.resume(instance, wasi: wasi) } }
         }
-        let parent = source.map { InterpreterParentFork(image: $0, host: host) }
+        let parent = source.map { InterpreterParentFork(image: $0, host: host, libraries: libraries) }
         parent?.link(to: &imports, store: store)
         let instance = try replacement ? module.prepareWASICommand(store: store, imports: imports) :
             module.instantiate(store: store, imports: imports)
-        return Prepared { try parent?.run(instance) ?? wasi.start(instance) }
+        return Prepared { try withExtendedLifetime(libraries) { try parent?.run(instance) ?? wasi.start(instance) } }
     }
 
     private func stage(_ args: [UInt32], memory: Memory) throws {

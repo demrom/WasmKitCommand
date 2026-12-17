@@ -1,0 +1,57 @@
+;; SPDX-License-Identifier: 0BSD
+;; Supply the compiled side module on stdin. The parent discards those
+;; bytes before fork. Its saved function pointer must work in both stores.
+(module
+  (type $next (func (result i32)))
+  (import "ashell_v1" "library_open" (func $open (param i32 i32) (result i32)))
+  (import "ashell_v1" "library_symbol" (func $symbol (param i32 i32 i32) (result i32)))
+  (import "ashell_v1" "process_fork" (func $fork (param i32 i32) (result i32)))
+  (import "ashell_v1" "process_wait" (func $wait (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") (export "__ashell_fork_v1_memory") 1)
+  (table (export "__indirect_function_table") 1 4 funcref)
+  (global (export "__stack_pointer") (export "__ashell_fork_v1_g0") (mut i32) (i32.const 1024))
+  (global $state (mut i32) (i32.const 0))
+  (func (export "asyncify_get_state") (result i32) (global.get $state))
+  (func (export "asyncify_start_unwind") (param i32) (global.set $state (i32.const 1)))
+  (func (export "asyncify_stop_unwind") (global.set $state (i32.const 0)))
+  (func (export "asyncify_start_rewind") (param i32) (global.set $state (i32.const 2)))
+  (func (export "asyncify_stop_rewind") (global.set $state (i32.const 0)))
+  (func (export "malloc") (param i32) (result i32)
+    ;; Re-entering the loader during allocation must fail before parsing.
+    (if (call $open (i32.const 0) (i32.const 1)) (then (call $exit (i32.const 80))))
+    (i32.const 2048))
+  (data (i32.const 256) "next\ff")
+  (func $call (result i32) (call_indirect (type $next) (i32.load (i32.const 300))))
+  (func (export "_start")
+    (local $pid i32) (local $handle i32) (local $size i32) (local $count i32)
+    (if (i32.eqz (global.get $state)) (then
+      ;; Read in small chunks so that this also exercises short input.
+      (block $eof
+        (loop $readMore
+          (i32.store (i32.const 264) (i32.add (i32.const 4096) (local.get $size)))
+          (i32.store (i32.const 268) (i32.const 64))
+          (if (call $read (i32.const 0) (i32.const 264) (i32.const 1) (i32.const 272))
+            (then (call $exit (i32.const 81))))
+          (local.set $count (i32.load (i32.const 272)))
+          (br_if $eof (i32.eqz (local.get $count)))
+          (local.set $size (i32.add (local.get $size) (local.get $count)))
+          (if (i32.gt_u (local.get $size) (i32.const 4096)) (then (call $exit (i32.const 88))))
+          (br $readMore)))
+      (local.set $handle (call $open (i32.const 4096) (local.get $size)))
+      (if (i32.eqz (local.get $handle)) (then (call $exit (i32.const 82))))
+      ;; A malformed name must not resolve the replacement character export.
+      (if (call $symbol (local.get $handle) (i32.const 260) (i32.const 1))
+        (then (call $exit (i32.const 89))))
+      (memory.fill (i32.const 4096) (i32.const 0) (i32.const 4096))
+      (i32.store (i32.const 300) (call $symbol (local.get $handle) (i32.const 256) (i32.const 4)))
+      (if (i32.ne (call $call) (i32.const 41)) (then (call $exit (i32.const 83))))))
+    (local.set $pid (call $fork (i32.const 64) (i32.const 128)))
+    (if (i32.eq (global.get $state) (i32.const 1)) (then (return)))
+    (if (i32.lt_s (local.get $pid) (i32.const 0)) (then (call $exit (i32.const 84))))
+    (if (i32.eqz (local.get $pid)) (then (call $exit (call $call))))
+    (if (i32.ne (call $wait (local.get $pid) (i32.const 0) (i32.const 320)) (local.get $pid))
+      (then (call $exit (i32.const 85))))
+    (if (i32.ne (i32.load (i32.const 320)) (i32.const 10752)) (then (call $exit (i32.const 86))))
+    (if (i32.ne (call $call) (i32.const 42)) (then (call $exit (i32.const 87))))))
