@@ -884,18 +884,34 @@ private final class AOTWorkerChild {
     typealias Signal = @convention(c) (UnsafeMutableRawPointer, CInt) -> CInt
     typealias JobEvent = @convention(c) (UnsafeMutableRawPointer, CInt) -> CInt
     let signal: Signal?
+    typealias Control = @convention(c) (CInt, CInt, CInt) -> CInt
     let jobEvent: JobEvent?
+    let control: Control?
     let handle: UnsafeMutableRawPointer
     let reap: Reap
+    let poll: Reap?
     let release: Release
     var waitStatus: CInt?
 
-    init(handle: UnsafeMutableRawPointer, reap: Reap, release: Release, signal: Signal? = nil, jobEvent: JobEvent? = nil) {
-        self.signal = signal
-        self.jobEvent = jobEvent
+    init(handle: UnsafeMutableRawPointer, reap: Reap, release: Release, signal: @escaping Signal) {
         self.handle = handle
         self.reap = reap
         self.release = release
+        self.signal = signal
+        self.jobEvent = nil
+        self.control = nil
+        self.poll = nil
+    }
+
+    init(handle: UnsafeMutableRawPointer, reap: Reap, release: Release, jobEvent: JobEvent?) {
+        self.handle = handle
+        self.reap = reap
+        self.release = release
+        self.signal = nil
+        self.jobEvent = jobEvent
+        let scope = UnsafeMutableRawPointer(bitPattern: -2)
+        self.control = dlsym(scope, "ashell_worker_process_control").map { unsafeBitCast($0, to: Control.self) }
+        self.poll = dlsym(scope, "ashell_worker_poll_indexed_fork").map { unsafeBitCast($0, to: Reap.self) }
     }
 
     deinit { release(handle) }
@@ -1288,7 +1304,7 @@ private final class AOTHost {
 
     func wait(_ selector: CInt, _ flags: UInt32, _ address: UInt32, in memory: some GuestMemory) throws -> CInt {
         let peek = flags & 2 != 0
-        guard flags & ~15 == 0, !peek || flags & 1 == 0 else { throw WASIAbi.Errno.EINVAL }
+        guard flags & ~15 == 0 else { throw WASIAbi.Errno.EINVAL }
         guard selector > 0 || selector == -1 else { throw WASIAbi.Errno.ENOTSUP }
         if !peek {
             guard address != 0 else { throw WASIAbi.Errno.EFAULT }
@@ -1296,12 +1312,23 @@ private final class AOTHost {
         }
         while true {
             let pids = selector == -1 ? children.keys.sorted() : [selector]
-            guard pids.contains(where: { children[$0] != nil }) else { throw WASIAbi.Errno.ECHILD }
+            var pending = false
             for pid in pids {
                 guard let child = children[pid] else { continue }
                 if child.waitStatus == nil {
-                    if flags & 12 != 0, let jobEvent = child.jobEvent {
-                        let event = jobEvent(child.handle, CInt(flags & 14))
+                    // SIGCHLD readiness includes stops. The broker identifies jobs by PID.
+                    let events = peek ? (flags & 14) | 4 : flags & 12
+                    if events != 0 {
+                        let event: CInt
+                        if let jobEvent = child.jobEvent {
+                            event = jobEvent(child.handle, CInt(events))
+                        } else if let control = child.control {
+                            let result = WorkerDescriptors.withoutCancellation { control(15, pid, CInt(events)) }
+                            // Older workers may expose process control without job events.
+                            event = result == -ENOTSUP ? 0 : result
+                        } else {
+                            event = 0
+                        }
                         if event > 0 {
                             if !peek { try write([UInt32(bitPattern: event)], at: address, in: memory) }
                             return pid
@@ -1309,16 +1336,17 @@ private final class AOTHost {
                         if event < 0, event != -ECHILD, event != -ESRCH { throw aotErrno(-event) }
                     }
                     var status: CInt = 0
-                    let result = child.reap(child.handle, &status)
-                    if result < 0 {
-                        children.removeValue(forKey: pid)
-                        if result == -ESRCH || result == -ECHILD {
-                            if selector == -1 { continue }
-                            throw WASIAbi.Errno.ECHILD
-                        }
-                        throw aotErrno(-result)
-                    }
-                    if result == 1 { child.waitStatus = status }
+                    // Poll returns an exit code, not the wait status. Leave the receipt
+                    // in the broker until a consuming wait asks for the encoded status.
+                    let poll = peek ? child.poll : nil
+                    let query = poll ?? child.reap
+                    let result = WorkerDescriptors.withoutCancellation { query(child.handle, &status) }
+                    if result == 0 { pending = true; continue }
+                    if result < 0 && poll == nil { children.removeValue(forKey: pid) }
+                    if result == -ESRCH || result == -ECHILD { continue }
+                    guard result == 1 else { throw result < 0 ? aotErrno(-result) : WASIAbi.Errno.EIO }
+                    if poll != nil { return pid }
+                    child.waitStatus = status
                 }
                 guard let status = child.waitStatus else { continue }
                 if !peek {
@@ -1327,7 +1355,7 @@ private final class AOTHost {
                 }
                 return pid
             }
-            guard !children.isEmpty else { throw WASIAbi.Errno.ECHILD }
+            guard pending else { throw WASIAbi.Errno.ECHILD }
             if flags & 3 != 0 { return 0 }
             usleep(20_000)
         }
