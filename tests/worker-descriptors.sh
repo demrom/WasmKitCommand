@@ -51,7 +51,7 @@ run_explicit() {
     printf 'AB' >"$fixture/input"
     printf 'C' >"$fixture/cwd/marker"
     printf 'X' >"$fixture/replacement/marker"
-    if [[ $1 == spawn ]]; then
+    if [[ $1 == spawn || $1 == spawn-open-errors ]]; then
         printf ABAB >"$fixture/input"
         wasm-tools parse "$here/process-spawn-child.wat" -o "$fixture/cwd/child.wasm"
         chmod 700 "$fixture/cwd/child.wasm"
@@ -100,6 +100,10 @@ if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
     TEST_LEGACY_WORKER=1 run_explicit legacy "$out/legacy.wasm"
     wasm-tools parse "$here/process-spawn.wat" -o "$out/spawn.wasm"
     K=parent run_explicit spawn "$out/spawn.wasm"
+    wasm-tools parse "$here/spawn-open-errors.wat" -o "$out/spawn-open-errors.wasm"
+    run_explicit spawn-open-errors "$out/spawn-open-errors.wasm"
+    test -f "$out/spawn-open-errors/moved/created"
+    test ! -e "$out/spawn-open-errors/cwd/created"
     wasm-tools parse "$here/process-permissions.wat" -o "$out/permissions.wasm"
     (umask 022; run_explicit permissions "$out/permissions.wasm")
     test "$(stat -f %Lp "$out/permissions/moved/marker")" = 600
