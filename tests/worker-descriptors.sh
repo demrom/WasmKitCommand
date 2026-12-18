@@ -101,7 +101,7 @@ if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 26 ]]; then
     wasm-tools parse "$here/process-spawn.wat" -o "$out/spawn.wasm"
     K=parent run_explicit spawn "$out/spawn.wasm"
     wasm-tools parse "$here/spawn-open-errors.wat" -o "$out/spawn-open-errors.wasm"
-    run_explicit spawn-open-errors "$out/spawn-open-errors.wasm"
+    TEST_ABSOLUTE_GRANT=1 run_explicit spawn-open-errors "$out/spawn-open-errors.wasm"
     test -f "$out/spawn-open-errors/moved/created"
     test ! -e "$out/spawn-open-errors/cwd/created"
     wasm-tools parse "$here/process-permissions.wat" -o "$out/permissions.wasm"

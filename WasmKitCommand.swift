@@ -987,7 +987,8 @@ private struct ProcessInput<M: GuestMemory> {
             (0..<4).map { UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: $0 * 4, as: UInt32.self)) }
         }
         guard fields[1] > 0 else { throw WASIAbi.Errno.ENOENT }
-        guard fields[1] < PATH_MAX else { throw WASIAbi.Errno.ENAMETOOLONG }
+        // WASI libc accepts paths shorter than 4096 bytes. The resolved suffix must fit the host.
+        guard fields[1] < 4096 else { throw WASIAbi.Errno.ENAMETOOLONG }
         return (try string(fields[0], fields[1]), fields[2], fields[3])
     }
 
@@ -1186,7 +1187,7 @@ private final class AOTHost {
                     redirected.insert(target)
                     remove(target)
                     let action = try input.openAction(source)
-                    let (directory, path) = try spawnOpenPath(action.path, slots: slots, cwd: cwd)
+                    let (directory, path) = try spawnOpenPath(action.path, grants: entries, cwd: cwd)
                     let flags = try processOpenFlags(action.flags)
                     let mode = try flags.oflags.contains(.CREAT) ? creationMode(action.mode) : 0
                     let entry = try wasi.openSpawnFile(directory: directory, path: path, oflags: flags.oflags,
@@ -1207,21 +1208,26 @@ private final class AOTHost {
         }
     }
 
-    private func spawnOpenPath(_ path: String, slots: [UInt32: Descriptor], cwd: CInt?) throws -> (UInt32, String) {
+    private func spawnOpenPath(_ path: String, grants: [Descriptor], cwd: CInt?) throws -> (UInt32, String) {
         let root = WASIBridgeToHost.processRootRecordSlot
-        guard path.hasPrefix("/") else {
+        guard path.utf8.first == 47 else {
             guard cwd != nil else { throw WASIAbi.Errno.EBADF }
             return (root, path)
         }
-        let absolute = path.utf8.drop(while: { $0 == 47 })
+        // Match whole guest components without normalizing ".." or the suffix
+        // passed to the confined opener (a trailing slash changes open semantics).
+        func components(_ value: String) -> [Substring.UTF8View] {
+            value.utf8.split(separator: 47).filter { !$0.elementsEqual([46]) }
+        }
+        let absolute = components(path)
         var best: (slot: UInt32, length: Int, remainder: String)?
-        for entry in slots.values {
-            guard case .directory(let label?) = entry.kind, label.hasPrefix("/") else { continue }
-            let prefix = label.utf8.dropFirst()
-            guard absolute.starts(with: prefix) else { continue }
-            let suffix = absolute.dropFirst(prefix.count)
-            guard prefix.isEmpty || suffix.isEmpty || suffix.first == 47 else { continue }
-            let relative = String(decoding: suffix.drop(while: { $0 == 47 }), as: UTF8.self)
+        // Closing a child fd must not change which grant resolves an absolute path.
+        for entry in grants {
+            guard case .directory(let label?) = entry.kind, label.utf8.first == 47 else { continue }
+            let prefix = components(label)
+            guard absolute.starts(with: prefix, by: { $0.elementsEqual($1) }) else { continue }
+            let start = prefix.isEmpty ? path.startIndex : absolute[prefix.count - 1].endIndex
+            let relative = String(decoding: path.utf8[start...].drop(while: { $0 == 47 }), as: UTF8.self)
             let slot = entry.slot == root ? WASIBridgeToHost.processRootSelector : entry.slot
             if let best {
                 if best.length > prefix.count { continue }

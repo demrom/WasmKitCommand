@@ -65,10 +65,13 @@ int check_explicit_process_grant(int argc, char **argv) {
     assert(image >= 0 && file >= 0 && cwd >= 0);
     assert(rename("cwd", "moved") == 0 && rename("replacement", "cwd") == 0);
     assert(lseek(image, 1, SEEK_SET) == 1);
-    int records[] = {file, 8, FD_CLOEXEC | 0x600, file, 9, 0x600, cwd, 2, 0x100};
-    const char *labels[] = {NULL, NULL, "."};
+    int root = open("cwd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(root >= 0);
+    int records[] = {file, 8, FD_CLOEXEC | 0x600, file, 9, 0x600, cwd, 2, 0x100, cwd, 5, 0x100, root, 6, 0x100};
+    const char *labels[] = {NULL, NULL, ".", "/work", "/"};
     argv[1] = "missing-image.wasm";
-    int status = run(argc, argv, image, records, labels, 3, cwd);
+    int status = run(argc, argv, image, records, labels, getenv("TEST_ABSOLUTE_GRANT") ? 5 : 3, cwd);
+    close(root);
     assert(lseek(image, 0, SEEK_CUR) == 1);
     assert(fcntl(cwd, F_GETFD) >= 0 && fcntl(file, F_GETFD) >= 0);
     close(image);
